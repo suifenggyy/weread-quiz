@@ -10,6 +10,7 @@ from PIL import Image
 
 from .buttons import cyan_row_counts, find_option_buttons
 from ..errors import WqError
+from ..models import Rect
 
 # 题干所在的纵向区间。选项区不能算进去 —— 按钮动画噪声太大。
 _STEM_BAND = (250, 345)
@@ -20,6 +21,7 @@ _STEM_X_RANGE = (40, 390)
 _STEM_WHITE = 180
 
 _STEM_CHANGE_THRESHOLD = 20
+_CLICK_VERTICAL_TOLERANCE = 8
 
 _PROGRESS_CACHE_BAND = (248, 296)
 
@@ -90,26 +92,66 @@ def is_question_stable(before: Image.Image, after: Image.Image) -> bool:
     )
 
 
+def _option_text_masks(before: Image.Image, after: Image.Image,
+                       a: Rect, b: Rect) -> tuple[np.ndarray, np.ndarray]:
+    crop_a = (a.left + 8, a.top + 6, a.right - 8, a.bottom - 6)
+    crop_b = (b.left + 8, b.top + 6, b.right - 8, b.bottom - 6)
+    if abs(a.top - b.top) > 2:
+        # Compare absolute positions so a shifting contour does not shift the text.
+        crop_a = crop_b = (min(crop_a[0], crop_b[0]), min(crop_a[1], crop_b[1]),
+                           max(crop_a[2], crop_b[2]), max(crop_a[3], crop_b[3]))
+    return (np.asarray(before.crop(crop_a).convert("L")) >= _STEM_WHITE,
+            np.asarray(after.crop(crop_b).convert("L")) >= _STEM_WHITE)
+
+
 def is_same_question(before: Image.Image, after: Image.Image) -> bool:
-    """点击专用身份校验：题干、布局及逐按钮白色文字不变。"""
-    if not is_question_stable(before, after):
+    """点击前允许小幅纵向抖动，但仍检查题干和选项文字。"""
+    if before.size != after.size or is_new_question(before, after):
         return False
-    previous = find_option_buttons(before)
-    current = find_option_buttons(after)
+    try:
+        previous = find_option_buttons(before)
+        current = find_option_buttons(after)
+    except WqError:
+        return False
+    if len(previous) != len(current):
+        return False
     for a, b in zip(previous, current):
+        vertical_shift = abs(a.top - b.top)
+        if vertical_shift > _CLICK_VERTICAL_TOLERANCE:
+            return False
         if any(abs(getattr(a, name) - getattr(b, name)) > 2
-               for name in ("left", "top", "width", "height")):
+               for name in ("left", "width", "height")):
             return False
-        masks = []
-        for image, box in ((before, a), (after, b)):
-            interior = image.crop((box.left + 8, box.top + 6,
-                                   box.right - 8, box.bottom - 6))
-            masks.append(np.asarray(interior.convert("L")) >= _STEM_WHITE)
-        if masks[0].shape != masks[1].shape:
+        first, second = _option_text_masks(before, after, a, b)
+        if first.shape != second.shape:
             return False
-        if np.count_nonzero(masks[0] != masks[1]) > _STEM_CHANGE_THRESHOLD:
+        if np.count_nonzero(first != second) > _STEM_CHANGE_THRESHOLD:
+            return False
+        if (vertical_shift > 2
+                and np.count_nonzero(first & second) <= _STEM_CHANGE_THRESHOLD):
             return False
     return True
+
+
+def same_question_diff(before: Image.Image, after: Image.Image) -> str:
+    """说明同题校验在哪一步失败，仅供 screen_changed 留证；不参与判定。"""
+    if before.size != after.size:
+        return f"尺寸 {before.size}→{after.size}"
+    parts = [f"题干差异 {stem_change_count(before, after)}px（阈值 {_STEM_CHANGE_THRESHOLD}）"]
+    try:
+        previous = find_option_buttons(before)
+        current = find_option_buttons(after)
+    except WqError as exc:
+        parts.append(f"按钮定位失败：{exc}")
+        return "；".join(parts)
+    parts.append(f"按钮 {len(previous)}→{len(current)}")
+    for index, (a, b) in enumerate(zip(previous, current)):
+        shift = max(abs(getattr(a, name) - getattr(b, name))
+                    for name in ("left", "top", "width", "height"))
+        first, second = _option_text_masks(before, after, a, b)
+        text = int(np.count_nonzero(first != second)) if first.shape == second.shape else -1
+        parts.append(f"按钮{index + 1} 位移 {shift}px 文字差异 {text}px")
+    return "；".join(parts)
 
 
 def is_question_screen(image: Image.Image) -> bool:
@@ -194,31 +236,14 @@ def has_answer_reveal(image: Image.Image) -> bool:
 
 
 # 模板图的来源分辨率：卡片转角就是从这张 414×780 的真实答题页裁的。
-_TEMPLATE_REF_SIZE = (414, 780)
-
-# 搜索区域：截图里卡片左上角所在的那一块，比例坐标 (x0, y0, x1, y1)。
-#
-# 模板本身是 assets/pk_question_card.png —— 答题卡片左上角那一小段
-# **框线转角**（参考分辨率下 x26-58 / y196-238，共 32×42 像素）。
-# 它不含任何文字、不含倒计时、不含按钮，两题之间一模一样。
-#
-# x 从 2% 到 34%、y 从 21% 到 36% —— 覆盖卡片转角，上下左右各留了
-# 余量，让转角在区域里挪动几个像素也照样能匹配上。
-_TEMPLATE_REGION = (0.02, 0.21, 0.34, 0.36)
-
-# 归一化后的区域尺寸（参考分辨率下的像素）。
-_TEMPLATE_REGION_SIZE = (
-    int(round((_TEMPLATE_REGION[2] - _TEMPLATE_REGION[0]) * _TEMPLATE_REF_SIZE[0])),
-    int(round((_TEMPLATE_REGION[3] - _TEMPLATE_REGION[1]) * _TEMPLATE_REF_SIZE[1])),
-)
+_TEMPLATE_REF_WIDTH = 414
+# 模板是卡片左上角的框线。搜索区域按参考宽度换算，不随窗口底部空白拉伸。
+_TEMPLATE_SEARCH = (8, 164, 141, 341)
+_CARD_TOP_EDGE_MIN_FRACTION = 0.75
 
 # 匹配分数阈值。
 #
 _TEMPLATE_SCORE_THRESHOLD = 0.75
-
-# 宽高比容差。相对参考分辨率的宽高比偏差超过这个值就判"尺寸不可信"，
-# 返回 None —— 宁可不用这条判据，也别拿一个明显不同的画面硬比。
-_TEMPLATE_ASPECT_TOLERANCE = 0.15
 
 # Canny 边缘检测阈值。框线转角是细线，用边缘比用灰度更能凸显形状。
 _TEMPLATE_CANNY = (80, 200)
@@ -280,41 +305,38 @@ def _edges(image: Image.Image):
 
 
 def _template_score(image: Image.Image, template: Image.Image) -> float | None:
-    """算出这张图与卡片模板的相似度。尺寸不可信时返回 None。"""
+    """按窗口宽度定位题卡转角，并用同一高度的青色顶边复核。"""
     import cv2  # noqa: PLC0415
 
     width, height = image.size
-    ref_w, ref_h = _TEMPLATE_REF_SIZE
     if width <= 0 or height <= 0:
         return None
-    aspect = width / height
-    ref_aspect = ref_w / ref_h
-    if abs(aspect - ref_aspect) / ref_aspect > _TEMPLATE_ASPECT_TOLERANCE:
-        # 画面比例差太多，缩放也救不回来 —— 交给别的门控判断。
+    scale = width / _TEMPLATE_REF_WIDTH
+    x0, y0, x1, y1 = (round(value * scale) for value in _TEMPLATE_SEARCH)
+    y1 = min(y1, height)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    size = (round((x1 - x0) / scale), round((y1 - y0) / scale))
+    if size[0] < template.width or size[1] < template.height:
         return None
 
-    x0, y0, x1, y1 = _TEMPLATE_REGION
-    box = (
-        max(0, int(round(x0 * width))),
-        max(0, int(round(y0 * height))),
-        min(width, int(round(x1 * width))),
-        min(height, int(round(y1 * height))),
-    )
-    if box[2] - box[0] < 10 or box[3] - box[1] < 10:
-        return None
-    region = image.crop(box).resize(_TEMPLATE_REGION_SIZE, Image.LANCZOS)
-
-    haystack = _edges(region)
-    needle = _edges(template)
-    if (haystack.shape[0] < needle.shape[0]
-            or haystack.shape[1] < needle.shape[1]):
-        return None
-    result = cv2.matchTemplate(haystack, needle, cv2.TM_CCOEFF_NORMED)
-    return float(result.max())
+    rows = cyan_row_counts(image, top=y0, bottom=y1)
+    wide_rows = np.flatnonzero(rows >= width * _CARD_TOP_EDGE_MIN_FRACTION)
+    if not wide_rows.size:
+        return 0.0
+    region = image.crop((x0, y0, x1, y1)).resize(size, Image.LANCZOS)
+    result = cv2.matchTemplate(_edges(region), _edges(template), cv2.TM_CCOEFF_NORMED)
+    # 把匹配窗口的纵向范围换回截图坐标，只保留覆盖宽顶边的候选。
+    starts = np.arange(result.shape[0])
+    row_scale = (y1 - y0) / size[1]
+    top = np.rint(starts * row_scale).astype(int)
+    bottom = np.rint((starts + template.height) * row_scale).astype(int)
+    valid = ((top[:, None] <= wide_rows) & (wide_rows < bottom[:, None])).any(axis=1)
+    return float(result[valid].max()) if valid.any() else 0.0
 
 
 def looks_like_question_template(image: Image.Image) -> bool | None:
-    """卡片结构模板三态判定：匹配为 True，不匹配为 False，资源或比例不可用为 None。"""
+    """卡片结构模板三态判定：匹配为 True，不匹配为 False，无法检测为 None。"""
     template = _template_image()
     if template is None:
         return None
@@ -327,4 +349,3 @@ def looks_like_question_template(image: Image.Image) -> bool | None:
     if score is None:
         return None
     return score >= _TEMPLATE_SCORE_THRESHOLD
-

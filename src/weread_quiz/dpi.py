@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 from ctypes import wintypes
 
 from .models import Rect
@@ -25,6 +26,8 @@ class DpiError(RuntimeError):
 
 def init_dpi_awareness() -> float:
     """必须在导入 mss / pyautogui 之前调用，且整个进程只调一次。"""
+    if sys.platform == "darwin":
+        return get_scale_for_window(None)
     user32 = ctypes.windll.user32
     try:
         user32.SetProcessDpiAwarenessContext(
@@ -44,6 +47,38 @@ def init_dpi_awareness() -> float:
 
 def get_scale_for_window(hwnd: int | None) -> float:
     """查询缩放比。hwnd 为 None 时用主显示器。"""
+    if sys.platform == "darwin":
+        import AppKit
+        import Quartz
+
+        if hwnd is None:
+            screen = AppKit.NSScreen.mainScreen()
+            return float(screen.backingScaleFactor()) if screen is not None else 1.0
+        windows = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly,
+            Quartz.kCGNullWindowID,
+        ) or []
+        bounds = next(
+            (
+                item.get(Quartz.kCGWindowBounds)
+                for item in windows
+                if item.get(Quartz.kCGWindowNumber) == hwnd
+            ),
+            None,
+        )
+        if bounds is None:
+            return 1.0
+        center_x = float(bounds["X"]) + float(bounds["Width"]) / 2
+        center_y = float(bounds["Y"]) + float(bounds["Height"]) / 2
+        for screen in AppKit.NSScreen.screens():
+            device_id = int(screen.deviceDescription()["NSScreenNumber"])
+            display = Quartz.CGDisplayBounds(device_id)
+            if (
+                display.origin.x <= center_x < display.origin.x + display.size.width
+                and display.origin.y <= center_y < display.origin.y + display.size.height
+            ):
+                return float(screen.backingScaleFactor())
+        return 1.0
     user32 = ctypes.windll.user32
     try:
         if hwnd is None:

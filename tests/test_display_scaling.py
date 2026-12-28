@@ -67,6 +67,29 @@ def test_full_screen_capture_is_not_normalized(monkeypatch):
     assert image.size == (2560, 1440)
 
 
+def test_retina_capture_uses_logical_window_coordinates_for_clicks(monkeypatch):
+    requested = []
+
+    class RetinaMSS(_FakeMSS):
+        def grab(self, monitor):
+            requested.append(monitor)
+            return _FakeRaw((monitor["width"] * 2, monitor["height"] * 2))
+
+    monkeypatch.setattr(capture.mss, "MSS", RetinaMSS)
+    region = Rect(left=100, top=50, width=500, height=800)
+
+    image = capture.grab_screen(region)
+    box = Rect(left=60, top=340, width=310, height=44)
+    x, y = box_center_to_screen(region, box)
+
+    assert requested == [
+        {"left": 100, "top": 50, "width": 500, "height": 800}
+    ]
+    assert image.size == (BASELINE_WIDTH, 688)
+    assert x == pytest.approx(100 + (box.left + box.width / 2) * 500 / 430)
+    assert y == pytest.approx(50 + (box.top + box.height / 2) * 500 / 430)
+
+
 @pytest.mark.parametrize("factor", [1.0, 1.25, 1.5, 2.0])
 def test_click_point_stays_inside_the_window(factor):
     """点击点必须落在窗口内。

@@ -29,5 +29,9 @@ class WindowNotFound(WqError):
     """未找到微信宿主窗口。"""
 
 
+class DesktopPermissionError(WqError):
+    """操作系统未授予截图或鼠标控制权限。"""
+
+
 class NotAQuestionScreen(WqError):
     """当前界面不是答题页。"""

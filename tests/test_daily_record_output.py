@@ -4,6 +4,7 @@
 """
 
 import pytest
+from PIL import Image
 
 from weread_quiz.daily import runner as daily
 from weread_quiz.daily.hybrid import DailyHybridReader
@@ -45,8 +46,13 @@ class _Recorder:
 
     def __init__(self):
         self.messages = []
+        self.statuses = []
 
     def log(self, message):
+        self.messages.append(message)
+
+    def status(self, message):
+        self.statuses.append(message)
         self.messages.append(message)
 
     def shot(self, name, image=None):
@@ -72,16 +78,23 @@ def test_one_line_per_question_with_feedback_mark(desktop, monkeypatch, capsys):
                         lambda *a, **k: daily._WaitOutcome("next", desktop[0],
                                                           captured_at=100.25))
     monkeypatch.setattr(daily, "_read_final", lambda cfg, **kwargs: "success")
+    recorder = _Recorder()
 
-    report = daily.run_daily(_config(reader, _Recorder(), max_questions=2))
+    report = daily.run_daily(_config(reader, recorder, max_questions=2))
     assert report.outcome == "success" and report.answered == 2
 
-    lines = _question_lines(capsys.readouterr().out)
+    output = capsys.readouterr().out
+    lines = _question_lines(output)
     assert len(lines) == 2
     assert lines[0].startswith("  1. ") and lines[0].endswith("✓")
     assert lines[1].startswith("  1. ") and lines[1].endswith("✗")
     # 逐题行里不再单独打一行「答后反馈」。
-    assert "答后反馈" not in capsys.readouterr().out
+    assert "答后反馈" not in output
+    assert any("正在等待第一题" in message for message in recorder.statuses)
+    assert any("识别完成" in message and "选项" in message for message in recorder.statuses)
+    assert any("点击已发送" in message for message in recorder.statuses)
+    assert any("正在等待下一题" in message for message in recorder.statuses)
+    assert any("每日一答结束" in message for message in recorder.statuses)
 
 
 def test_per_question_token_only_goes_to_log(desktop, monkeypatch, capsys):
@@ -98,6 +111,37 @@ def test_per_question_token_only_goes_to_log(desktop, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "第 1 题 token" not in output
     assert any("第 1 题 token" in message for message in recorder.messages)
+
+
+def test_first_question_timeout_saves_last_frame_and_reports_paths(
+    monkeypatch, clock, tmp_path
+):
+    image = Image.new("RGB", (430, 788), "gray")
+    monkeypatch.setattr(daily, "grab_screen", lambda _region: image)
+    monkeypatch.setattr(daily, "is_blank_frame", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_screen", lambda _image: False)
+    recorder = _Recorder()
+    recorder.run_dir = tmp_path
+    recorder.shot = lambda name, image=None: (
+        image.save(path := tmp_path / f"{name}.png") or path
+    )
+    cfg = daily.DailyConfig(
+        Rect(0, 0, 430, 788), Vision(), verbose=False, recorder=recorder
+    )
+    context = daily.DailyCaptureContext()
+
+    found, question = daily.wait_for_question(
+        cfg, timeout=0.5, capture_context=context
+    )
+
+    assert found is None and question is None
+    assert context.timeout_screenshot == tmp_path / "first_question_timeout.png"
+    assert context.timeout_screenshot.exists()
+    report = daily.DailyReport()
+    monkeypatch.setattr(daily, "wait_for_question", lambda *args, **kwargs: (None, None))
+    daily._wait_first_question(cfg, report, capture_context=context)
+    assert str(context.timeout_screenshot) in report.error
+    assert str(tmp_path) in report.error
 
 
 def test_dry_run_line_marks_not_clicked(desktop, capsys):
@@ -136,6 +180,19 @@ def test_skipped_question_is_not_reported_as_answered(desktop, monkeypatch, caps
     assert lines and "跳过（screen_changed），未点击" in lines[0]
     assert lines[0].endswith("-")
     assert report.skipped == 1 and report.answered == 0
+
+
+def test_missing_first_question_reports_not_started_and_next_action(
+        monkeypatch, capsys):
+    reader = DailyHybridReader(Vision(), Ocr(read()), verbose=False)
+    recorder = _Recorder()
+    monkeypatch.setattr(daily, "wait_for_question", lambda *args, **kwargs: (None, None))
+
+    report = daily.run_daily(_config(reader, recorder))
+
+    assert report.outcome == "error"
+    assert any("答题未开始" in message for message in recorder.statuses)
+    assert any("请确认小程序已点" in message for message in recorder.statuses)
 
 
 @pytest.mark.parametrize("skipped", [True, False])

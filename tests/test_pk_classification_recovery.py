@@ -157,4 +157,6 @@ def test_run_continues_after_sixth_question_misclassification(scene, monkeypatch
     assert report.ui_numbers == [6, 7]
     assert len(clicks) == 2
     assert vision.calls == 2
-    assert len(finals) == 1
+    assert report.outcome == "questions_exhausted"
+    assert "对局未结束" in report.error
+    assert finals == []

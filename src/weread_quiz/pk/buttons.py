@@ -84,29 +84,37 @@ def find_option_buttons(image: Image.Image) -> list[Rect]:
     """定位选项按钮，返回按从上到下排序的矩形。"""
     height = image.size[1]
     bands = option_bands(image)
-    centers = [(top + bottom) // 2 for top, bottom in bands]
 
-    if not centers:
+    if not bands:
         raise WqError(
             "没检测到选项按钮边框。可能不在答题界面，或者界面改版了 —— "
             "对照 data/runs/ 里最新的截图确认"
         )
-    if len(centers) < _MIN_OPTIONS:
+    if len(bands) < _MIN_OPTIONS:
         raise WqError(
-            f"只检测到 {len(centers)} 个选项按钮，至少要 {_MIN_OPTIONS} 个才像答题界面"
+            f"只检测到 {len(bands)} 个选项按钮，至少要 {_MIN_OPTIONS} 个才像答题界面"
         )
-    if len(centers) > _MAX_OPTIONS:
+    if len(bands) > _MAX_OPTIONS:
         raise WqError(
-            f"检测到 {len(centers)} 个按钮，超过合理上限 {_MAX_OPTIONS} —— "
+            f"检测到 {len(bands)} 个按钮，超过合理上限 {_MAX_OPTIONS} —— "
             "多半是卡片边框被误当成按钮，界面可能改版了"
         )
 
+    top = bands[0][0]
+    crop = image.crop((_BUTTON_LEFT, top, _BUTTON_LEFT + _BUTTON_WIDTH, bands[-1][1] + 1))
+    row_counts = _cyan_mask(np.asarray(crop.convert("RGB"))).sum(axis=1)
     boxes = []
-    for center in centers:
+    for start, end in bands:
+        # A thin attachment can extend the contour without moving the button.
+        wide = np.flatnonzero(row_counts[start - top:end - top + 1] >= _MIN_BUTTON_WIDTH)
+        if wide.size and wide[-1] - wide[0] + 1 >= _MIN_BAND_HEIGHT:
+            center = start + (int(wide[0]) + int(wide[-1])) // 2
+        else:
+            center = (start + end) // 2
         center = min(center, height - _BUTTON_HEIGHT // 2)
-        top = center - _BUTTON_HEIGHT // 2
         boxes.append(
-            Rect(left=_BUTTON_LEFT, top=top, width=_BUTTON_WIDTH, height=_BUTTON_HEIGHT)
+            Rect(left=_BUTTON_LEFT, top=center - _BUTTON_HEIGHT // 2,
+                 width=_BUTTON_WIDTH, height=_BUTTON_HEIGHT)
         )
     return boxes
 

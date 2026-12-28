@@ -189,17 +189,30 @@ def test_cli_closes_vision_if_advance_fails(monkeypatch, tmp_path, capsys):
     from weread_quiz.daily import hybrid as daily_hybrid
     from weread_quiz.daily import vision as daily_vision
     from weread_quiz import dpi
-    from weread_quiz.window import finder
+    from weread_quiz.window import finder, foreground
 
+    events = []
     cfg = SimpleNamespace(model_name="fake", model_thinking=True, validate_model=lambda: None)
     monkeypatch.setattr(configuration.AppConfig, "from_env", lambda: cfg)
     monkeypatch.setattr(dpi, "init_dpi_awareness", lambda: None)
     monkeypatch.setattr(dpi, "get_scale_for_window", lambda hwnd: 1.0)
+    monkeypatch.setattr(foreground, "ensure_desktop_permissions", lambda: None)
     region = SimpleNamespace(left=0, top=0, width=430, height=788, as_dict=lambda: {})
     host = SimpleNamespace(title="微信读书", width=430, height=788, left=0, top=0,
-                           hwnd=1, to_rect=lambda: region)
-    monkeypatch.setattr(finder, "find_wechat_window", lambda: host)
-    monkeypatch.setattr(capture, "RunRecorder", lambda **k: SimpleNamespace(run_dir=tmp_path, log=lambda *a: None))
+                           handle=1, hwnd=1, to_rect=lambda: region)
+
+    def find_window():
+        events.append("window")
+        return host
+
+    monkeypatch.setattr(finder, "find_wechat_window", find_window)
+    monkeypatch.setattr(cli, "_capture_region", lambda _host: region)
+    recorder = SimpleNamespace(
+        run_dir=tmp_path,
+        log=lambda *a: None,
+        status=lambda message: events.append(message),
+    )
+    monkeypatch.setattr(capture, "RunRecorder", lambda **k: recorder)
     monkeypatch.setattr(capture, "grab_screen", lambda region: frame())
     closed = []
     vision = SimpleNamespace(close=lambda: closed.append(True), usage=None)
@@ -209,6 +222,8 @@ def test_cli_closes_vision_if_advance_fails(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "_advance_to_ready", lambda *a, **k: False)
     assert cli._cmd_daily(False) == 2
     assert closed == [True]
+    assert events[0].startswith("运行开始：每日一答（瓜分天数）；答题尚未开始")
+    assert events.index("window") > 0
     output = capsys.readouterr().out
     assert "识别预算=9s" in output and "文本上限=9s" in output
 

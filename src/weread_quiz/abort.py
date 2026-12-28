@@ -10,6 +10,7 @@ pyautogui 的 FAILSAFE（把鼠标推到屏幕左上角）保留作兜底，Esc 
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 from ctypes import wintypes
 
@@ -31,8 +32,11 @@ class KbdllHookStruct(ctypes.Structure):
     ]
 
 
-_HookProc = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", None)
+_HookProc = (
+    _WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+    if _WINFUNCTYPE is not None else None
+)
 
 
 class Aborted(Exception):
@@ -97,6 +101,8 @@ def start(timeout: float = 0.5) -> bool:
 
     非 Windows 或钩子装不上时返回 False —— 角落 failsafe 仍然兜底。
     """
+    if sys.platform != "win32":
+        return False
     with _lock:
         if not _state["started"]:
             _state["started"] = True
@@ -109,6 +115,21 @@ def start(timeout: float = 0.5) -> bool:
                              name="esc-watcher", daemon=True).start()
     # 等钩子装上再返回：调用方要据此告诉用户 Esc 能不能用。
     return _installed.wait(timeout)
+
+
+def stop_messages(hook_available: bool) -> tuple[str | None, str]:
+    """Return a startup warning and interruption instruction for this platform."""
+    if sys.platform == "darwin":
+        return (
+            "⚠ macOS 不支持全局 Esc 中止。",
+            "就把鼠标移到屏幕左上角；终端有焦点时也可按 Ctrl+C",
+        )
+    if hook_available:
+        return None, "就按 Esc 键"
+    return (
+        "⚠ Esc 中止不可用（键盘钩子没装上）—— 只能把鼠标推到屏幕左上角中止。",
+        "就把鼠标推到屏幕左上角",
+    )
 
 
 def hooked() -> bool:

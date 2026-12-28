@@ -106,14 +106,16 @@ def test_unstarted_observer_does_not_add_result_for_skip_or_dry_run():
 
 def test_finish_records_once_without_changing_game_outcome():
     messages = []
+    statuses = []
     feedback = observer()
     feedback.observe(frame(RED))
     result = {"answer": 0}
-    recorder = SimpleNamespace(log=messages.append)
+    recorder = SimpleNamespace(log=messages.append, status=statuses.append)
     feedback.finish(result, recorder=recorder, verbose=False, label="第 1 题")
     feedback.finish(result, recorder=recorder, verbose=False, label="第 1 题")
     assert result == {"answer": 0, "answer_feedback": "wrong"}
-    assert len(messages) == 1 and "错误" in messages[0]
+    assert statuses == ["第 1 题 答后反馈：错误"]
+    assert messages == []
 
 
 def test_pk_wait_reuses_existing_frame(monkeypatch):

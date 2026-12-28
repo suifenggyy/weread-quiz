@@ -14,10 +14,21 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 import time
 from ctypes import wintypes
 
 from ..models import Rect
+from .types import WindowInfo
+
+
+def ensure_desktop_permissions() -> None:
+    """检查当前平台是否授予截图与输入控制权限。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import ensure_desktop_permissions as check_macos
+
+        check_macos()
+
 
 # Win32 常量
 SW_RESTORE = 9
@@ -48,12 +59,20 @@ _SM_CYVIRTUALSCREEN = 79
 
 def is_topmost(hwnd: int) -> bool:
     """窗口当前是不是置顶状态。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import is_topmost as is_topmost_macos
+
+        return is_topmost_macos(hwnd)
     user32 = ctypes.windll.user32
     return bool(user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
 
 
 def set_topmost(hwnd: int) -> bool:
     """置顶窗口，并把最小化的窗口恢复出来。成功返回 True。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import set_topmost as set_topmost_macos
+
+        return set_topmost_macos(hwnd)
     user32 = ctypes.windll.user32
     if not hwnd:
         return False
@@ -70,6 +89,10 @@ def set_topmost(hwnd: int) -> bool:
 
 def clear_topmost(hwnd: int) -> bool:
     """取消置顶（跑完还原窗口原来的状态）。成功返回 True。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import clear_topmost as clear_topmost_macos
+
+        return clear_topmost_macos(hwnd)
     user32 = ctypes.windll.user32
     if not hwnd:
         return False
@@ -87,8 +110,14 @@ def _dwm_flush() -> None:
         pass
 
 
-def redraw(hwnd: int) -> None:
+def redraw(hwnd: int | WindowInfo) -> None:
     """强制窗口重绘，并等合成器把这一帧刷出来。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import redraw as redraw_macos
+
+        if isinstance(hwnd, WindowInfo):
+            redraw_macos(hwnd)
+        return
     if not hwnd:
         return
     ctypes.windll.user32.RedrawWindow(
@@ -98,7 +127,7 @@ def redraw(hwnd: int) -> None:
     _dwm_flush()
 
 
-def bring_to_front(hwnd: int) -> bool:
+def bring_to_front(hwnd: int | WindowInfo) -> bool:
     """把小程序窗口抬到前面、激活，并置顶。
 
     **激活是关键**：小程序是 GPU 合成窗口，焦点丢了就停止渲染 —— 只用
@@ -109,37 +138,55 @@ def bring_to_front(hwnd: int) -> bool:
 
     返回是否成功激活（激活失败也仍然置顶，照样能盖住控制台）。
     """
-    user32 = ctypes.windll.user32
-    if not hwnd:
+    if sys.platform == "darwin":
+        from .foreground_macos import bring_to_front as bring_to_front_macos
+
+        if isinstance(hwnd, WindowInfo):
+            return bring_to_front_macos(hwnd)
         return False
-    if user32.IsIconic(hwnd):
+    handle = hwnd.handle if isinstance(hwnd, WindowInfo) else hwnd
+    user32 = ctypes.windll.user32
+    if not handle:
+        return False
+    if user32.IsIconic(handle):
         # 最小化的窗口在屏幕上没有画面 —— 抓屏只会抓到它底下的东西。
-        user32.ShowWindow(hwnd, SW_RESTORE)
-    activated = bool(user32.SetForegroundWindow(ctypes.c_void_p(hwnd)))
-    user32.BringWindowToTop(ctypes.c_void_p(hwnd))
-    set_topmost(hwnd)
-    redraw(hwnd)
+        user32.ShowWindow(handle, SW_RESTORE)
+    activated = bool(user32.SetForegroundWindow(ctypes.c_void_p(handle)))
+    user32.BringWindowToTop(ctypes.c_void_p(handle))
+    set_topmost(handle)
+    redraw(handle)
     # 给应用一点时间把内容画出来。
     time.sleep(_SETTLE_SECONDS)
     return activated
 
 
-def refresh_window(hwnd: int) -> None:
+def refresh_window(hwnd: int | WindowInfo) -> None:
     """白屏时的急救：重新激活 + 强制重绘。"""
-    if not hwnd:
+    if sys.platform == "darwin":
+        from .foreground_macos import refresh_window as refresh_window_macos
+
+        if isinstance(hwnd, WindowInfo):
+            refresh_window_macos(hwnd)
         return
-    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-    redraw(hwnd)
+    handle = hwnd.handle if isinstance(hwnd, WindowInfo) else hwnd
+    if not handle:
+        return
+    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(handle))
+    redraw(handle)
     time.sleep(0.15)
 
 
 def console_hwnd() -> int:
     """本进程的控制台窗口句柄（没有控制台时是 0）。"""
+    if sys.platform == "darwin":
+        return 0
     return int(ctypes.windll.kernel32.GetConsoleWindow() or 0)
 
 
 def window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """窗口矩形 (left, top, width, height)。"""
+    if sys.platform == "darwin":
+        return None
     rect = wintypes.RECT()
     if not ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd),
                                               ctypes.byref(rect)):
@@ -189,6 +236,10 @@ def move_console_aside(avoid: Rect) -> tuple[bool, tuple[int, int, int, int] | N
 
     返回 (是否挪过, 控制台原来的位置)。没压着就什么都不做。
     """
+    if sys.platform == "darwin":
+        from .foreground_macos import move_console_aside as move_console_aside_macos
+
+        return move_console_aside_macos(avoid)
     hwnd = console_hwnd()
     if not hwnd:
         return False, None
@@ -209,6 +260,11 @@ def move_console_aside(avoid: Rect) -> tuple[bool, tuple[int, int, int, int] | N
 
 def restore_console(rect: tuple[int, int, int, int] | None) -> None:
     """把控制台挪回原位。"""
+    if sys.platform == "darwin":
+        from .foreground_macos import restore_console as restore_console_macos
+
+        restore_console_macos(rect)
+        return
     if rect is None:
         return
     hwnd = console_hwnd()

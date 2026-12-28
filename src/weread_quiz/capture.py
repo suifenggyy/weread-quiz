@@ -74,15 +74,38 @@ class RunRecorder:
 
     def log(self, message: str) -> None:
         """追加一行日志，带时间戳和子命令前缀。"""
+        line = self._format_log_line(message)
+        self._append_log_line(line)
+        if self.echo:
+            self._print_status(line)
+
+    def status(self, message: str) -> None:
+        """把关键运行状态同步写入 run.log 和终端。"""
+        line = self._format_log_line(message)
+        try:
+            self._append_log_line(line)
+        except OSError as exc:
+            self._print_status(
+                f"{line}（run.log 写入失败：{type(exc).__name__}）"
+            )
+            return
+        self._print_status(line)
+
+    def _format_log_line(self, message: str) -> str:
         stamp = datetime.now().strftime("%H:%M:%S")
         prefix = f"[{self.mode}] " if self.mode else ""
+        return f"[{stamp}] {prefix}{message}"
+
+    def _append_log_line(self, line: str) -> None:
         with (self.run_dir / "run.log").open("a", encoding="utf-8") as fh:
-            fh.write(f"[{stamp}] {prefix}{message}\n")
-        if self.echo:
-            try:
-                print(f"[{stamp}] {prefix}{message}")
-            except Exception:  # noqa: BLE001 - 控制台关闭不能影响答题
-                pass
+            fh.write(f"{line}\n")
+
+    @staticmethod
+    def _print_status(line: str) -> None:
+        try:
+            print(line)
+        except Exception:  # noqa: BLE001 - 控制台关闭不能影响答题
+            pass
 
 
 def normalize_to_baseline(image: Image.Image) -> Image.Image:

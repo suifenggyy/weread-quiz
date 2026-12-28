@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
-import traceback
 import time
+from pathlib import Path
 
 from pyautogui import FailSafeException
 
@@ -19,9 +19,60 @@ from .pk.runner import PKCaptureContext, _answer_from_pre_read, run_pk, wait_for
 from .pk.hybrid import HybridQuestionReader  # PK 的 OCR 快路径（门控不通过回退图片）
 from .pk.ocr import RapidOcrReader  # 同上
 from .route import ROUTE_PK, get_route
-from .usage import emit_usage, safe_log, usage_since, usage_snapshot
+from .usage import emit_status, emit_usage, safe_log, usage_since, usage_snapshot
 from .model_service import build_model_service
 from .vision import PROMPT_PK  # 同上
+
+_active_recorder = None
+
+
+def _register_recorder(recorder) -> None:
+    global _active_recorder
+    _active_recorder = recorder
+
+
+def _report_run_failure(recorder, exc: BaseException) -> None:
+    if recorder is None:
+        return
+    if isinstance(exc, abort.Aborted):
+        action = "已收到中止请求；请确认微信页面状态后再运行。"
+    elif isinstance(exc, FailSafeException):
+        action = "鼠标急停已触发；请确认微信页面状态后再运行。"
+    elif isinstance(exc, KeyboardInterrupt):
+        action = "收到终端中断；确认是否已点击后再运行。"
+    elif isinstance(exc, (FileNotFoundError, ValueError)):
+        action = "请检查 .env 配置和所需文件后重试。"
+    else:
+        action = "请查看终端错误详情、run.log 和截图，按提示处理后重试。"
+
+    run_dir = getattr(recorder, "run_dir", None)
+    evidence = None
+    question_confirmed = None
+    if run_dir is not None:
+        try:
+            run_path = Path(run_dir)
+            screenshots = sorted(run_path.glob("*.png"))
+            evidence = screenshots[-1] if screenshots else None
+            log_text = (run_path / "run.log").read_text(encoding="utf-8")
+            question_confirmed = any(
+                marker in log_text
+                for marker in ("已确认答题页", "已确认 PK 答题页")
+            )
+        except OSError:
+            question_confirmed = None
+    context = f"运行记录：{run_dir}。" if run_dir is not None else ""
+    if evidence is not None:
+        context += f"最新截图：{evidence}。"
+    if question_confirmed:
+        phase = "答题中止；当前题和点击结果需要核对。"
+    elif question_confirmed is False:
+        phase = "答题尚未开始或尚未确认首题。"
+    else:
+        phase = "答题状态无法从日志确认；请核对当前页面和截图。"
+    emit_status(
+        recorder,
+        f"运行中止（{type(exc).__name__}）；{phase}{context}{action}",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -213,12 +264,16 @@ def _advance_to_ready(route, region, reader, recorder, ocr=None, refresh=None) -
         refresh=refresh,
         **options,
     )
-    if not ok:
-        print()
-        print("⚠ 没能自动推进到答题界面，已停下。")
-        print("  截图和日志在上面的运行目录里 —— 对照截图确认程序停在哪一页，")
-        print("  手动处理后重跑。程序不会在不确定的界面上乱点。")
     return ok
+
+
+def _capture_region(window):
+    """Use the native window on Windows and the embedded portrait view on macOS."""
+    if sys.platform == "darwin":
+        from .window.viewport_macos import resolve_capture_region
+
+        return resolve_capture_region(window)
+    return window.to_rect()
 
 
 def _cmd_clean(keep_days: int, dry_run: bool) -> int:
@@ -249,30 +304,61 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
     from .window.foreground import (
         bring_to_front,
         clear_topmost,
+        ensure_desktop_permissions,
         move_console_aside,
         refresh_window,
         restore_console,
     )
 
     init_dpi_awareness()
+    ensure_desktop_permissions()
     cfg = AppConfig.from_env()
     cfg.validate_model()
 
-    if not abort.start():
-        print("⚠ Esc 中止不可用（键盘钩子没装上）—— 只能把鼠标推到屏幕左上角中止。")
+    recorder = RunRecorder(mode="daily")
+    _register_recorder(recorder)
+    route_label = {
+        "daily-days": "瓜分天数",
+        "daily-coins": "瓜分书币",
+    }.get(route_name, route_name)
+    emit_status(
+        recorder,
+        f"运行开始：每日一答（{route_label}）；答题尚未开始，正在定位微信窗口",
+    )
+
+    abort_hooked = abort.start()
+    warning, stop_instruction = abort.stop_messages(abort_hooked)
+    if warning:
+        print(warning)
 
     host = find_wechat_window()
-    region = host.to_rect()
-    scale = get_scale_for_window(host.hwnd)
-    print(f"✓ 微信窗口：{host.title!r} {host.width}×{host.height} @({host.left},{host.top})"
-          f"（系统缩放 {scale * 100:.0f}%）")
+    if sys.platform == "darwin":
+        bring_to_front(host)
+    region = _capture_region(host)
+    scale = get_scale_for_window(host.handle)
+    emit_status(
+        recorder,
+        f"已定位微信窗口：{host.title!r} {host.width}×{host.height} "
+        f"@({host.left},{host.top})（系统缩放 {scale * 100:.0f}%）",
+    )
+    if sys.platform == "darwin":
+        emit_status(
+            recorder,
+            f"已定位竖屏小程序区域：{region.width}×{region.height} "
+            f"@({region.left},{region.top})；答题尚未开始",
+        )
+    else:
+        emit_status(
+            recorder,
+            f"使用微信窗口区域：{region.width}×{region.height} "
+            f"@({region.left},{region.top})；答题尚未开始",
+        )
 
-    recorder = RunRecorder(mode="daily")
     safe_log(recorder, f"daily 启动，dry_run={dry_run} 窗口 {region.as_dict()}")
     print(f"✓ 截图与日志：{recorder.run_dir}")
     print()
     if not dry_run:
-        print("开始答题。鼠标会被程序控制 —— 想中止就按 Esc 键。")
+        print(f"开始答题。鼠标会被程序控制 —— 想中止{stop_instruction}。")
         if getattr(cfg, "daily_use_props_on_failure", False):
             print("注意：无有效答案时优先跳题、其次换题（数量和颜色均可用才点）；不使用复活卡。")
         else:
@@ -294,7 +380,7 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
     # 小程序窗口置顶 + 激活：抓屏按它在屏幕上的位置来，窗口被控制台盖住
     # 就抓错画面。激活是必须的 —— GPU 合成的窗口失去焦点会停止渲染，
     # 只置顶不激活会留在一块白屏上。
-    if not bring_to_front(host.hwnd):
+    if not bring_to_front(host):
         print("⚠ 小程序窗口没能激活 —— 请确认它没有被别的窗口挡住")
     console_moved, console_rect = move_console_aside(region)
     if console_moved:
@@ -342,7 +428,7 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
             dry_run=dry_run,
             ocr=terminal_ocr,
             use_props_on_failure=getattr(cfg, "daily_use_props_on_failure", False),
-            refresh=lambda: refresh_window(host.hwnd),
+            refresh=lambda: refresh_window(host),
         )
         if not dry_run:
             # 正式模式才推进 —— dry-run 需要用户已经手动停在答题页。
@@ -351,12 +437,12 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
             if not _advance_to_ready(
                 route, region, reader, recorder,
                 ocr=getattr(reader, "_ocr", None),
-                refresh=lambda: refresh_window(host.hwnd),
+                refresh=lambda: refresh_window(host),
             ):
                 return 2
         report = run_daily(daily_cfg)
     finally:
-        clear_topmost(host.hwnd)
+        clear_topmost(host.handle)
         restore_console(console_rect)
         vision.close()
         emit_usage("本局", usage_since(vision, start), recorder)
@@ -409,17 +495,25 @@ def _cmd_pk(dry_run: bool, max_questions: int, keep_days: int | None = None,
     from .window.foreground import (
         bring_to_front,
         clear_topmost,
+        ensure_desktop_permissions,
         move_console_aside,
         refresh_window,
         restore_console,
     )
 
+    init_dpi_awareness()
+    ensure_desktop_permissions()
     cfg = AppConfig.from_env()
     cfg.validate_model()
-    init_dpi_awareness()
 
-    if not abort.start():
-        print("⚠ Esc 中止不可用（键盘钩子没装上）—— 只能把鼠标推到屏幕左上角中止。")
+    recorder = RunRecorder(mode="pk", echo=trace)
+    _register_recorder(recorder)
+    emit_status(recorder, "运行开始：问答 PK；答题尚未开始，正在定位微信窗口")
+
+    abort_hooked = abort.start()
+    warning, stop_instruction = abort.stop_messages(abort_hooked)
+    if warning:
+        print(warning)
 
     if not no_clean:
         from .clean import clean
@@ -428,12 +522,28 @@ def _cmd_pk(dry_run: bool, max_questions: int, keep_days: int | None = None,
         clean(DATA_DIR, keep_days=keep_days)
 
     host = find_wechat_window()
-    region = host.to_rect()
-    scale = get_scale_for_window(host.hwnd)
-    print(f"✓ 微信窗口：{host.title!r} {host.width}×{host.height} @({host.left},{host.top})"
-          f"（系统缩放 {scale * 100:.0f}%）")
+    if sys.platform == "darwin":
+        bring_to_front(host)
+    region = _capture_region(host)
+    scale = get_scale_for_window(host.handle)
+    emit_status(
+        recorder,
+        f"已定位微信窗口：{host.title!r} {host.width}×{host.height} "
+        f"@({host.left},{host.top})（系统缩放 {scale * 100:.0f}%）",
+    )
+    if sys.platform == "darwin":
+        emit_status(
+            recorder,
+            f"已定位竖屏小程序区域：{region.width}×{region.height} "
+            f"@({region.left},{region.top})；答题尚未开始",
+        )
+    else:
+        emit_status(
+            recorder,
+            f"使用微信窗口区域：{region.width}×{region.height} "
+            f"@({region.left},{region.top})；答题尚未开始",
+        )
 
-    recorder = RunRecorder(mode="pk", echo=trace)
     safe_log(recorder, f"启动，窗口 {region.as_dict()}")
     print(f"✓ 截图与日志：{recorder.run_dir}")
     if trace:
@@ -477,7 +587,7 @@ def _cmd_pk(dry_run: bool, max_questions: int, keep_days: int | None = None,
     # 小程序窗口置顶 + 激活：抓屏按它在屏幕上的位置来，窗口被控制台盖住
     # 就抓错画面。激活是必须的 —— GPU 合成的窗口失去焦点会停止渲染，
     # 只置顶不激活会留在一块白屏上。
-    if not bring_to_front(host.hwnd):
+    if not bring_to_front(host):
         print("⚠ 小程序窗口没能激活 —— 请确认它没有被别的窗口挡住")
     console_moved, console_rect = move_console_aside(region)
     if console_moved:
@@ -492,35 +602,46 @@ def _cmd_pk(dry_run: bool, max_questions: int, keep_days: int | None = None,
             if not _advance_to_ready(
                 ROUTE_PK, region, reader, recorder,
                 ocr=getattr(reader, "_ocr", None),
-                refresh=lambda: refresh_window(host.hwnd),
+                refresh=lambda: refresh_window(host),
             ):
                 return 2
         return _run_pk_with_vision(
             cfg, region, reader, recorder, dry_run, max_questions,
-            refresh=lambda: refresh_window(host.hwnd),
+            stop_instruction=stop_instruction,
+            refresh=lambda: refresh_window(host),
         )
     finally:
-        clear_topmost(host.hwnd)
+        clear_topmost(host.handle)
         restore_console(console_rect)
         vision.close()
 
 
 def _run_pk_with_vision(cfg, region, vision, recorder, dry_run, max_questions,
-                        refresh=None) -> int:
+                        stop_instruction, refresh=None) -> int:
     """真正跑 PK 的逻辑。单独拆出来是为了让 vision.close() 能用 finally 兜住。"""
     start = usage_snapshot(vision)
     try:
         if dry_run:
             print("dry-run 模式：只识别不点击。请先在小程序里点『自动匹配』或『邀请好友』。")
+            emit_status(recorder, "PK dry-run：正在等待已展示的答题页；只识别，不点击")
             context = PKCaptureContext()
             image, question = wait_for_question(
                 region, vision, timeout=180.0, capture_context=context,
                 # 传 OCR 引擎：等待阶段模板判否时用它读题号行做第二判据
                 # （见 pk.wait_for_question）。
                 ocr=getattr(vision, "_ocr", None),
+                recorder=recorder,
             )
             if image is None:
                 print("超时：没等到答题界面")
+                screenshot = context.timeout_screenshot
+                evidence = (f"最新截图：{screenshot}。" if screenshot is not None
+                            else "没有保存到可用截图。")
+                emit_status(
+                    recorder,
+                    f"PK dry-run：等待答题页超时，尚未开始答题；未点击。"
+                    f"{evidence}运行目录：{recorder.run_dir}",
+                )
                 return 1
             from .pk.buttons import find_option_buttons
 
@@ -531,28 +652,60 @@ def _run_pk_with_vision(cfg, region, vision, recorder, dry_run, max_questions,
                     if context.confirmed_at is not None and context.confirmed_at > anchor:
                         anchor = context.confirmed_at
                     deadline = anchor + 6.0
-                if context.ocr_read is not None:
-                    question = _answer_from_pre_read(vision, context.ocr_read, deadline=deadline)
-                else:
-                    question = vision.read_question(image, prompt=PROMPT_PK, deadline=deadline)
+                try:
+                    if context.ocr_read is not None:
+                        question = _answer_from_pre_read(
+                            vision, context.ocr_read, deadline=deadline
+                        )
+                    else:
+                        question = vision.read_question(
+                            image, prompt=PROMPT_PK, deadline=deadline
+                        )
+                except WqError as exc:
+                    screenshot = recorder.shot("dry_run", image=image)
+                    emit_status(
+                        recorder,
+                        f"PK dry-run：已确认答题页，但模型识别失败"
+                        f"（{type(exc).__name__}），未取得答案；未点击。"
+                        f"截图：{screenshot}",
+                    )
+                    return 1
+            screenshot = recorder.shot("dry_run", image=image)
             if question is None:
                 print("已确认答题页，但模型未取得答案；未点击。")
-                recorder.shot("dry_run", image=image)
+                emit_status(
+                    recorder,
+                    f"PK dry-run：已确认答题页，但未取得模型答案；未点击。截图：{screenshot}",
+                )
                 return 0
 
             emit_usage("第 1 题", getattr(vision, "last_question_usage", None) or usage_since(vision), recorder)
             boxes = find_option_buttons(image)
-            recorder.shot("dry_run", image=image)
             print()
             print(f"题干：{question.stem}")
+            options = []
             for i, opt in enumerate(question.options):
                 marker = "  ← 答案" if i == question.answer_index else ""
                 y = boxes[i].center_y if i < len(boxes) else "?"
                 print(f"  [{i}] y={y}  {opt}{marker}")
+                options.append(f"[{i}] {opt} (y={y})")
+            answer_index = question.answer_index
+            answer = (
+                question.options[answer_index]
+                if isinstance(answer_index, int)
+                and 0 <= answer_index < len(question.options)
+                else "未取得可映射的选项答案"
+            )
+            emit_status(
+                recorder,
+                f"PK dry-run：第 1 题识别完成，题干「{question.stem}」；"
+                f"选项：{'；'.join(options)}；模型选择「{answer}」；未点击。截图：{screenshot}",
+            )
             print(f"\n截图：{recorder.run_dir}")
+            emit_status(recorder, f"PK dry-run 完成：仅识别，未点击；截图：{screenshot}")
             return 0
 
-        print("开始答题。鼠标会被程序控制 —— 想中止就按 Esc 键。")
+        print(f"开始答题。鼠标会被程序控制 —— 想中止{stop_instruction}。")
         print("过期或题面变化会跳过，不点击；记录按处理轮次编号，未必对应实际题号。")
         print()
         try:
@@ -568,11 +721,10 @@ def _run_pk_with_vision(cfg, region, vision, recorder, dry_run, max_questions,
                 ocr=getattr(vision, "_ocr", None),
                 refresh=refresh,
             )
-        except BaseException:
-            # 异常只打在控制台的话，run.log 里什么都没有 —— 下次只能靠猜。
-            # 把完整 traceback 落进日志（用户自己的机器，不涉及外发）。
+        except BaseException as exc:
+            # 异常正文可能包含请求凭据，只记录类型；main 会发出可操作的状态提示。
             if recorder:
-                safe_log(recorder, f"运行异常：\n{traceback.format_exc()}")
+                safe_log(recorder, f"运行异常类型：{type(exc).__name__}")
             raise
 
         if report.questions:
@@ -614,6 +766,8 @@ def _force_utf8_output() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _active_recorder
+    _active_recorder = None
     _force_utf8_output()
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -632,25 +786,36 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "daily":
             return _cmd_daily(dry_run=args.dry_run, route_name=args.route)
     except WqError as exc:
+        _report_run_failure(_active_recorder, exc)
         print(f"错误：{exc}", file=sys.stderr)
         return 2
-    except abort.Aborted:
+    except abort.Aborted as exc:
+        _report_run_failure(_active_recorder, exc)
         print("\n已中止（按了 Esc）。", file=sys.stderr)
         return 130
-    except FailSafeException:
+    except FailSafeException as exc:
+        _report_run_failure(_active_recorder, exc)
         print("\n已中止（鼠标推到了屏幕左上角）。", file=sys.stderr)
         return 130
     except FileNotFoundError as exc:
         # 缺标定文件 / 缺 .env
+        _report_run_failure(_active_recorder, exc)
         print(f"错误：{exc}", file=sys.stderr)
         return 2
     except ValueError as exc:
         # 配置校验失败（缺环境变量、枚举值非法）
+        _report_run_failure(_active_recorder, exc)
         print(f"配置错误：{exc}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        _report_run_failure(_active_recorder, exc)
         print("\n已中断。", file=sys.stderr)
         return 130
+    except Exception as exc:
+        _report_run_failure(_active_recorder, exc)
+        raise
+    finally:
+        _active_recorder = None
 
     parser.error("未知命令")
     return 1

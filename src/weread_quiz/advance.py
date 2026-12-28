@@ -9,6 +9,7 @@ from . import abort
 from .capture import BLANK_REFRESH_ROUNDS, grab_screen, is_blank_frame
 from .click import click_box
 from .models import Rect
+from .usage import emit_status
 
 DEFAULT_MIN_CONFIDENCE = 0.85
 
@@ -128,10 +129,13 @@ def advance_to_question(region, ocr, recorder, targets,
     last_target = targets[-1] if targets else None
     deadline = time.monotonic() + timeout
     last_seen: list[str] = []
+    last_recognized: list[str] = []
     # 本轮推进中作废的目标（复核时位置对不上）。
     banned: set[str] = set()
     # 连续读到空白帧的轮数。
     blank_rounds = 0
+    last_status_target = None
+    last_recheck_status = None
 
     while time.monotonic() < deadline:
         abort.check()
@@ -146,10 +150,13 @@ def advance_to_question(region, ocr, recorder, targets,
         else:
             blank_rounds = 0
         if is_question_page is not None and is_question_page(image):
+            emit_status(recorder, "导航：已确认答题页；答题尚未开始，正在识别首题")
             return True
 
         lines = _read_all_lines(ocr, image)
         last_seen = [text for text, _, _ in lines]
+        if last_seen:
+            last_recognized = last_seen
 
         # 作废的目标从屏幕上消失了 → 页面已经换掉了，它重新变得可信。
         for name in list(banned):
@@ -159,40 +166,76 @@ def advance_to_question(region, ocr, recorder, targets,
         usable = [t for t in targets if t not in banned]
         hit = find_target(lines, usable)
         if hit is None:
+            last_status_target = None
+            last_recheck_status = None
             time.sleep(poll_interval)
             continue
 
         if before_click is not None:
             before_click(hit.text)
+        if hit.text != last_status_target:
+            emit_status(
+                recorder,
+                f"导航：识别到入口「{hit.text}」（置信度 {hit.confidence:.3f}）；"
+                "正在点击前复核",
+            )
+            last_status_target = hit.text
+            last_recheck_status = None
         status = _recheck(region, ocr, hit)
         if status == _RECHECK_GONE:
             _log(recorder, f"推进：复核时「{hit.text}」已消失，本轮放弃")
+            if last_recheck_status != (hit.text, status):
+                emit_status(
+                    recorder,
+                    f"导航：入口「{hit.text}」复核未通过（已消失）；未点击，继续等待",
+                )
+                last_recheck_status = (hit.text, status)
             time.sleep(poll_interval)
             continue
         if status == _RECHECK_MOVED:
             banned.add(hit.text)
             _log(recorder, f"推进：复核时「{hit.text}」位置已变，本轮不再点击它")
+            if last_recheck_status != (hit.text, status):
+                emit_status(
+                    recorder,
+                    f"导航：入口「{hit.text}」复核未通过（位置已变化）；未点击，继续等待",
+                )
+                last_recheck_status = (hit.text, status)
             time.sleep(poll_interval)
             continue
 
         rect = box_to_rect(hit.box)
         _log(recorder, f"推进：点击「{hit.text}」(置信度 {hit.confidence:.3f})")
+        if last_recheck_status != (hit.text, _RECHECK_OK):
+            emit_status(recorder, f"导航：入口「{hit.text}」复核通过；即将点击")
+            last_recheck_status = (hit.text, _RECHECK_OK)
         click_box(rect, region)
         if hit.text == last_target:
-            # 白名单的最后一个目标 —— 点完就是进入答题。
+            emit_status(
+                recorder,
+                f"导航完成：已点击最后入口「{hit.text}」；尚未确认答题页，正在等待首题确认",
+            )
             return True
+        emit_status(recorder, f"导航：已点击「{hit.text}」；继续查找下一入口")
         time.sleep(poll_interval)
 
     # 超时：把当前画面存下来 —— 那是排错的唯一依据。
+    screenshot = None
     if recorder:
         try:
-            path = recorder.shot("advance_stuck")
-            _log(recorder, f"推进失败：读到的文字 {last_seen}")
-            _log(recorder, f"推进失败时的截图：{path}")
-            # 打印到终端 —— 用户在控制台前看不到 run.log。
-            print(f"  推进失败时的截图：{path}")
+            screenshot = recorder.shot("advance_stuck")
+            _log(recorder, f"推进失败：读到的文字 {last_recognized}")
+            _log(recorder, f"推进失败时的截图：{screenshot}")
         except Exception:  # noqa: BLE001 - 落盘失败不该掩盖超时本身
             pass
+    evidence = f"截图：{screenshot}。" if screenshot is not None else ""
+    recognized = (f"最近识别到的文字：{last_recognized[:8]}。"
+                  if last_recognized else "没有识别到可点击入口。")
+    emit_status(
+        recorder,
+        f"导航超时：答题尚未开始。{recognized}{evidence}"
+        "请对照当前页面和截图手动进入答题页后重试。",
+    )
     return False
 
 

@@ -95,6 +95,23 @@ def safe_log(recorder, message: str) -> None:
             pass  # 日志失败不能触发请求重试或掩盖原异常。
 
 
+def emit_status(recorder: object | None, message: str) -> None:
+    status = getattr(recorder, "status", None)
+    if callable(status):
+        try:
+            status(message)
+        except Exception as exc:
+            try:
+                print(f"{message}（状态写入异常：{type(exc).__name__}）")
+            except Exception:
+                pass
+        return
+    try:
+        print(message)
+    except Exception:
+        pass
+
+
 def _usage_line(label: str, usage: UsageSnapshot) -> str:
     try:
         return usage_message(label, usage)

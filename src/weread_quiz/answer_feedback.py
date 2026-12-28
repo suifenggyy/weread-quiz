@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from .models import Rect
-from .usage import safe_log
+from .usage import emit_status, safe_log
 
 # 采样点共 18 个。
 _POINTS = 18
@@ -176,7 +176,7 @@ class AnswerFeedback:
         text = {"correct": "正确", "wrong": "错误",
                 "unknown": "未确认（未捕获到明确的同题变色反馈）"}[self.status]
         message = f"{label} 答后反馈：{text}"
-        safe_log(recorder, message)
+        emit_status(recorder, message)
         if self.status == "unknown":
             safe_log(recorder, f"{label} 答后反馈诊断：{self._reason}；"
                      f"{self._before_detail}；{self._color_detail}")
@@ -198,5 +198,3 @@ class AnswerFeedback:
         self._diagnostic_frame = None
         # 窗口帧是整张 430×788 的截图，留着就是十几兆内存 —— 报完就放掉。
         self._window.clear()
-        if verbose and not getattr(recorder, "echo", False):
-            print(f"  {message}")

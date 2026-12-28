@@ -53,10 +53,14 @@ def test_prop_lookup_only_for_enabled_real_guess(desktop, monkeypatch, enabled, 
 
 def test_failed_model_clicks_prop_instead_of_answer(desktop, monkeypatch):
     monkeypatch.setattr(daily, "read_props", lambda *a: [state()])
-    config = cfg(use_props_on_failure=True)
+    statuses = []
+    recorder = SimpleNamespace(log=lambda _message: None, status=statuses.append)
+    config = cfg(use_props_on_failure=True, recorder=recorder)
     result = daily._answer_one_question_inner(config, desktop[0], question())
     assert result["prop"] == "skip" and result["answer"] is None
     assert not result["guessed"] and desktop[1] == [665]
+    assert any("点击前复核通过" in message for message in statuses)
+    assert any("点击已发送" in message for message in statuses)
     # 点击前记账 —— 报告能看见用过一张卡。
     assert len(config.prop_uses) == 1
     assert config.prop_uses[0]["kind"] == "skip"

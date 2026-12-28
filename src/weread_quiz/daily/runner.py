@@ -30,7 +30,15 @@ from .vision import (
 )
 from ..errors import AnswerUnavailable, NotAQuestionScreen, OcrRejected, RecognitionTimeout, WqError
 from ..record import format_question_line
-from ..usage import PhaseTotals, Stopwatch, log_usage, safe_log, usage_since, usage_snapshot
+from ..usage import (
+    PhaseTotals,
+    Stopwatch,
+    emit_status,
+    log_usage,
+    safe_log,
+    usage_since,
+    usage_snapshot,
+)
 from ..vision import VisionQuestion, VisionService, _check_deadline
 
 # daily 无可读取的倒计时，仍保留固定 9 秒识别预算。
@@ -92,6 +100,7 @@ class DailyCaptureContext:
 
     captured_at: float | None = None
     confirmed_at: float | None = None
+    timeout_screenshot: object | None = None
     ocr_read: object | None = None
     ocr_accepted: bool = False
     local_attempted: bool = False
@@ -137,6 +146,7 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
 
     context = capture_context if capture_context is not None else DailyCaptureContext()
     context.captured_at = context.confirmed_at = None
+    context.timeout_screenshot = None
     context.ocr_read = None
     context.ocr_accepted = context.local_attempted = False
     context.polls = 0
@@ -148,6 +158,7 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
     fallback_used = False
     # 连续读到空白帧的轮数（窗口还没把内容画出来）。
     blank_rounds = 0
+    last_image = None
     totals = PhaseTotals()
     local = getattr(cfg.vision, "read_question_local", None)
     local_available = callable(local) and getattr(cfg.vision, "local_ocr_available", None) is not False
@@ -161,6 +172,7 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
         abort.check()
         captured_at = time.monotonic()
         image = grab_screen(cfg.region)
+        last_image = image
         context.polls += 1
         if is_blank_frame(image):
             # 窗口还没把内容画出来（GPU 合成窗口失去焦点会停止渲染）——
@@ -228,6 +240,10 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
         totals.add("轮询等待", time.monotonic() - poll_started, unit="次")
     if cfg.verbose:
         print(f"\n  等待 {timeout:.0f}s 仍未进入答题界面")
+    if last_image is not None:
+        context.timeout_screenshot = _safe_shot(
+            cfg, "first_question_timeout", last_image
+        )
     return finish()
 
 
@@ -346,6 +362,10 @@ def answer_one_question(
         if context.captured_at is None and not cfg.dry_run:
             return _skip_result(question, "capture_time_unknown")
         if question is None:
+            emit_status(
+                cfg.recorder,
+                f"第 {question_no} 题：正在读取题干和选项",
+            )
             try:
                 question = _identify_question(cfg, image, context)
             except AnswerUnavailable as exc:
@@ -354,6 +374,22 @@ def answer_one_question(
                                           options=[], answer_index=None, screen="question")
             if watch:
                 watch.mark("模型识别")
+        if question is not None:
+            progress_no = _expected_progress_no(question, context)
+            label = (f"第 {progress_no} 题" if progress_no is not None
+                     else f"处理第 {question_no} 轮（题号未读到）")
+            options = list(getattr(question, "options", []) or [])
+            answer_index = getattr(question, "answer_index", None)
+            if (isinstance(answer_index, int)
+                    and 0 <= answer_index < len(options)):
+                choice = f"模型选择「{options[answer_index]}」"
+            else:
+                choice = f"模型答案下标：{answer_index if answer_index is not None else '未提供'}"
+            emit_status(
+                cfg.recorder,
+                f"{label}识别完成：题干「{getattr(question, 'stem', '')}」；"
+                f"选项 {options}；{choice}",
+            )
         if (not cfg.dry_run and not question.local_read
                 and time.monotonic() - context.captured_at >= _MAX_CAPTURE_AGE):
             # 图龄超限**不再直接丢答案** —— 按题号复核一次。
@@ -483,7 +519,16 @@ def _answer_one_question_inner(
             if not is_same_question(image, fresh) or has_answer_reveal(fresh):
                 return _skip_result(question, "screen_changed_after_prop_check")
             box = pick_button(find_option_buttons(fresh), answer)
+        chosen = (question.options[answer]
+                  if answer < len(question.options) else f"第 {answer + 1} 个按钮")
+        label = f"第 {progress_no} 题" if progress_no is not None else f"第 {question_no} 轮"
+        emit_status(
+            cfg.recorder,
+            f"{label}点击前复核通过；即将点击「{chosen}」"
+            f"{'（蒙答）' if guessed else ''}",
+        )
         click_box(box, cfg.region, pause=0.15)
+        emit_status(cfg.recorder, f"{label}点击已发送；正在确认答后状态")
         if feedback is not None:
             # 非末题：等待阶段每 0.25 秒就有一次取帧，不额外抓屏。
             feedback.start(fresh, box)
@@ -521,22 +566,26 @@ def _try_use_prop(cfg, image, *, progress_no, question_no, last_question=False):
     prop = choose_prop(states, last_question=last_question,
                        allow_skip=progress_no is not None)
     if prop is None:
+        emit_status(cfg.recorder, "未检测到满足使用条件的道具；继续执行当前答题策略")
         return None
     # OCR 之后重新取帧：题面、库存文字及颜色必须仍与判读时一致。
     latest = grab_screen(cfg.region)
     if not is_same_question(image, latest) or has_answer_reveal(latest):
         _safe_shot(cfg, "prop_validation_failed", latest)
         safe_log(cfg.recorder, "道具：点击前题面已变化，不使用道具")
+        emit_status(cfg.recorder, "道具点击前复核未通过（题面已变化）；未点击道具")
         return None
     current = next((p for p in read_props(latest, cfg.ocr) if p.kind == prop.kind), None)
     # 复核同样要求数量和颜色两个条件 —— 数量读不出（count=None）也算不可用。
     if current is None or not current.available:
         _safe_shot(cfg, "prop_validation_failed", latest)
         safe_log(cfg.recorder, f"道具：点击前{_prop_name(prop.kind)}已不可用，不使用道具")
+        emit_status(cfg.recorder, f"{_prop_name(prop.kind)}点击前复核未通过；未点击道具")
         return None
     if current.count != prop.count:
         _safe_shot(cfg, "prop_validation_failed", latest)
         safe_log(cfg.recorder, f"道具：点击前{_prop_name(prop.kind)}的数量已变化，不使用道具")
+        emit_status(cfg.recorder, f"{_prop_name(prop.kind)}库存复核未通过；未点击道具")
         return None
     abort.check()
     # **先记账再点击** —— 点击抛异常时也要留下"用过一张卡"的痕迹。
@@ -545,11 +594,16 @@ def _try_use_prop(cfg, image, *, progress_no, question_no, last_question=False):
     cfg.prop_uses.append(record)
     _safe_shot(cfg, f"prop_{prop.kind}_before", latest)
     try:
+        emit_status(
+            cfg.recorder,
+            f"{_prop_name(prop.kind)}点击前复核通过；即将点击，点击前库存 {prop.count}",
+        )
         click_box(current.text_box, cfg.region, pause=0.15)
     except FailSafeException:
         raise
     except Exception as exc:  # noqa: BLE001 - 点击可能已经发出，不允许再蒙答
         raise WqError(f"道具点击失败，无法确认是否已消耗：{exc}") from exc
+    emit_status(cfg.recorder, f"{_prop_name(prop.kind)}点击已发送；正在确认是否生效")
     safe_log(cfg.recorder, f"道具点击：{prop.kind}，点击前库存 {prop.count}")
     return {"prop": prop.kind, "prop_count": prop.count}
 
@@ -738,12 +792,13 @@ def _frames_consistent(before: Image.Image, after: Image.Image) -> bool:
         return False
 
 
-def _safe_shot(cfg: DailyConfig, label: str, image: Image.Image | None) -> None:
+def _safe_shot(cfg: DailyConfig, label: str, image: Image.Image | None):
     if cfg.recorder and image is not None:
         try:
-            cfg.recorder.shot(label, image=image)
+            return cfg.recorder.shot(label, image=image)
         except Exception as exc:  # noqa: BLE001 - 留证不能覆盖业务结果
             safe_log(cfg.recorder, f"截图失败（{label}）：{type(exc).__name__}: {exc}")
+    return None
 
 
 def _confirm_terminal(cfg: DailyConfig, frame: Image.Image,
@@ -949,6 +1004,29 @@ def _stop_non_question(cfg, report, current, exc, watch):
 
 
 def run_daily(cfg: DailyConfig) -> DailyReport:
+    emit_status(cfg.recorder, "正在等待第一题；答题尚未开始")
+    report = _run_daily(cfg)
+    if report.outcome == "error" and not report.questions:
+        emit_status(
+            cfg.recorder,
+            f"答题未开始：{report.error}请检查截图和 run.log 后重试。",
+        )
+    elif report.outcome == "interrupted":
+        emit_status(
+            cfg.recorder,
+            f"答题中止：已处理 {len(report.questions)} 题。"
+            "请检查截图和 run.log，确认当前微信页面状态后再重试。",
+        )
+    else:
+        emit_status(
+            cfg.recorder,
+            f"每日一答结束：{report.outcome}；已点击作答 {report.answered} 题，"
+            f"跳过 {report.skipped} 题。",
+        )
+    return report
+
+
+def _run_daily(cfg: DailyConfig) -> DailyReport:
     """跑完一局每日一答。"""
     report = DailyReport()
     # 道具记录只有一份 —— 点击前记账的 cfg.prop_uses 与报告共用。
@@ -965,6 +1043,10 @@ def run_daily(cfg: DailyConfig) -> DailyReport:
     wait_seconds = watch.elapsed()
     for question_no in range(1, cfg.max_questions + 1):
         abort.check()
+        progress_no = _expected_progress_no(question, context)
+        label = (f"第 {progress_no} 题" if progress_no is not None
+                 else f"第 {question_no} 题（题号未读到）")
+        emit_status(cfg.recorder, f"已确认答题页；正在识别{label}")
         feedback = AnswerFeedback("daily")
         # 末题不走换题等待：答后颜色只亮一瞬，必须提前取帧才抓得到。
         # 判据与结算页的读取分支一致（都用 question_no == max_questions）。
@@ -1028,6 +1110,21 @@ def run_daily(cfg: DailyConfig) -> DailyReport:
                     safe_log(cfg.recorder, message)
         report.questions.append(result)
         skipped = result.get("skipped", False)
+        if skipped:
+            reason = {
+                "screen_changed": "点击前题面已变化",
+                "capture_time_unknown": "截图采集时间未知",
+                "capture_too_old": "截图过期且题号复核未通过",
+                "screen_changed_after_prop_check": "道具检查后题面已变化",
+            }.get(result.get("error"), "答案或页面校验未通过")
+            emit_status(
+                cfg.recorder,
+                f"第 {ui_number or question_no} 题已跳过，未点击；原因：{reason}",
+            )
+        elif result.get("prop") == "skip":
+            emit_status(cfg.recorder, f"第 {ui_number or question_no} 题已使用跳题卡；未点击答案")
+        elif cfg.dry_run:
+            emit_status(cfg.recorder, f"第 {ui_number or question_no} 题 dry-run 完成；未点击")
         if not skipped and not cfg.dry_run and not result.get("prop"):
             # 跳过的题**不计入 answered** —— 它根本没点。
             report.answered += 1
@@ -1096,6 +1193,11 @@ def run_daily(cfg: DailyConfig) -> DailyReport:
                 print(format_question_line(result, ui_number=ui_number,
                                            question_no=question_no))
             return report
+        if prop_outcome is None:
+            emit_status(
+                cfg.recorder,
+                f"第 {ui_number or question_no} 题处理完成；正在等待下一题或结算页",
+            )
         outcome = prop_outcome or wait_for_next_question(cfg, current, watch, feedback=feedback)
         if result.get("prop") != "skip":
             feedback.finish(result, recorder=cfg.recorder, verbose=False,
@@ -1143,6 +1245,7 @@ def run_daily(cfg: DailyConfig) -> DailyReport:
 
 def _read_final(cfg: DailyConfig, *, feedback: AnswerFeedback | None = None) -> str:
     """点完最后一题后读结算页，返回 "success" / "fail" / "final_pending"。"""
+    emit_status(cfg.recorder, "最后一题处理完成；正在读取结算页")
     if feedback is not None:
         # 结算页要等一会儿才出现；这段等待里连取几帧 ——
         # 答后颜色只亮一瞬，等 3 秒再去抓只剩渐隐的暗色。
@@ -1164,6 +1267,7 @@ def _read_final(cfg: DailyConfig, *, feedback: AnswerFeedback | None = None) -> 
             print(f"  读结算页失败：{exc}")
     if cfg.recorder:
         safe_log(cfg.recorder, f"结算页判读：{verdict}")
+    emit_status(cfg.recorder, f"结算页判读完成：{verdict}")
     if verdict == "成功":
         return "success"
     if verdict == "失败":
@@ -1182,6 +1286,14 @@ def _wait_first_question(cfg: DailyConfig, report: DailyReport,
         watch.mark(f"等待首题({context.polls}轮)")
     if image is None:
         report.outcome = "error"
-        report.error = "没等到答题界面。请确认小程序已点『开始答题』或类似按钮。"
+        run_dir = getattr(cfg.recorder, "run_dir", None)
+        screenshot = context.timeout_screenshot
+        evidence = (f"最新截图：{screenshot}。" if screenshot is not None
+                    else "没有保存到可用截图。")
+        location = f"运行目录：{run_dir}。" if run_dir is not None else ""
+        report.error = (
+            "没等到答题界面。请确认小程序已点『开始答题』或类似按钮。"
+            f"{evidence}{location}"
+        )
         safe_log(cfg.recorder, report.error)
     return image, question, q_start, context.polls

@@ -7,7 +7,7 @@
 打开小程序，双击启动器，让本地 OCR 和模型配合作答。
 
 [![Release](https://img.shields.io/github/v/release/StrayRabbit/weread-quiz)](https://github.com/StrayRabbit/weread-quiz/releases/latest)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%20(source)-lightgrey)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
@@ -25,7 +25,7 @@
 - **三条答题路线**：支持问答 PK、每日一答瓜分天数、每日一答瓜分书币；PK 平局后继续加时赛。
 - **本地识别，模型判答**：截图、OCR、按钮定位和点击复核在本地完成，通常只把题干与选项发给模型；需要时才用截图兜底。
 - **模型自由搭配**：支持 OpenAI 兼容接口及决策模型，可额外配置视觉模型进行复核与读图兜底。
-- **点击前再确认**：页面或同题身份无法确认时不点击并留证；支持 **Esc** 紧急中止。
+- **点击前再确认**：页面或同题身份无法确认时不点击并留证；Windows 支持 **Esc** 紧急中止。
 
 > [!WARNING]
 > 模型可能答错，超时或无有效答案时默认也可能蒙答。**正式每日一答答错会用完当日机会，无法恢复。** 使用前请阅读[使用须知](#使用须知)。本项目仅供学习研究使用。
@@ -36,9 +36,11 @@
 
 从 [Releases](https://github.com/StrayRabbit/weread-quiz/releases/latest) 下载 **`weread-quiz-v*-win64.zip`**，解压后运行，不需要另装 Python 或 uv。
 
+> macOS 目前提供源码运行方式，不提供免安装包。需要 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)；在源码目录运行 `uv sync`，然后可双击 `首次配置.command` 创建并打开 `.env`。
+
 ### 2. 填写模型配置
 
-双击 **`首次配置.bat`**，在打开的 `.env` 中填写以下三项并保存：
+Windows 双击 **`首次配置.bat`**；macOS 使用 **`首次配置.command`**。在打开的 `.env` 中填写以下三项并保存：
 
 ```dotenv
 MODEL_BASE_URL=你的模型接口地址
@@ -50,15 +52,20 @@ MODEL_NAME=你的模型名称
 
 ### 3. 打开小程序，选择启动器
 
-在 **Windows 微信客户端**中打开微信读书小程序，停在游戏中心入口页，然后双击对应启动器：
+在 Windows 或 macOS 微信桌面客户端中打开微信读书小程序，停在游戏中心入口页，然后双击对应启动器：
 
-| 启动器 | 答题路线 |
-| --- | --- |
-| `启动PK.bat` | 自动匹配 → 问答 PK；常规 10 题，平局继续加时赛 |
-| `启动每日一答-瓜分天数.bat` | 每日一答 → 瓜分天数，12 题 |
-| `启动每日一答-瓜分书币.bat` | 每日一答 → 瓜分书币，12 题 |
+| 答题路线 | Windows | macOS |
+| --- | --- | --- |
+| 自动匹配 → 问答 PK；常规 10 题，平局继续加时赛 | `启动PK.bat` | `启动PK.command` |
+| 每日一答 → 瓜分天数，12 题 | `启动每日一答-瓜分天数.bat` | `启动每日一答-瓜分天数.command` |
+| 每日一答 → 瓜分书币，12 题 | `启动每日一答-瓜分书币.bat` | `启动每日一答-瓜分书币.command` |
 
-运行时保持小程序窗口可见、无遮挡；需要停止时按 **Esc**。不要同时运行多个启动器。
+运行时保持小程序窗口可见、无遮挡；Windows 可按 **Esc** 中止。macOS 使用鼠标左上角 failsafe，或在终端有键盘焦点时按 **Ctrl+C**。不要同时运行多个启动器。
+
+PK 的题卡识别按窗口宽度定位，不要求固定窗口高度；仍需完整显示答题卡片和选项。
+PK 点击前会复核题干和选项；按钮上下轻微偏移时，只有选项文字仍匹配才会点击。答题点击后，程序会把遮住选项的鼠标指针移到窗口空白处；如果复核时指针又遮住选项，会移开后重试一次。
+
+首次在 macOS 运行前，还需在“系统设置 → 隐私与安全性”中为运行程序的终端授予“屏幕录制”和“辅助功能”权限；授权后退出并重新打开终端。macOS 会自动定位微信窗口内的竖屏小程序画面；若提示无法定位，请让该画面完整显示且不要被其他窗口遮挡。macOS 不会自动置顶或移动终端窗口。
 
 <details>
 <summary>找不到入口？使用小程序直达链接</summary>
@@ -145,7 +152,8 @@ VISION_NAME=支持读图的模型名称
 
 ## 使用须知
 
-- **桌面环境**：仅支持 Windows 10/11。小程序窗口不能被遮挡；程序会将其前置、置顶，结束后还原置顶状态。显示缩放无需改为 100%，支持 100% / 125% / 150% / 200%。
+- **桌面环境**：支持 Windows 10/11，以及通过源码运行的 macOS。Windows 会将小程序窗口前置、置顶，结束后还原置顶状态；macOS 不能保证置顶，需自行保持窗口可见、无遮挡。Windows 常见显示缩放无需改为 100%；macOS 会适配 Retina 缩放。
+- **macOS 权限与中止**：终端必须获得“屏幕录制”和“辅助功能”权限。macOS 不使用全局键盘监听，因此不支持按 Esc 中止；可将鼠标移到屏幕左上角，或在终端有焦点时按 Ctrl+C。
 - **失败时的行为**：读题或判答失败时，根据模型能力和剩余预算尝试图片兜底；文本超时不再串行回退图片。仍无答案时，默认在同题复核通过后蒙第一个选项。PK 可用 `GUESS_ON_FAILURE=0` 关闭蒙答，**此开关不控制每日一答**。
 - **每日一答与道具**：默认不使用道具，答错会用完当日机会。设置 `DAILY_USE_PROPS_ON_FAILURE=1` 后，无有效答案时优先尝试已有跳题卡、其次换题卡；关闭或无可用道具时仍可能蒙答。详见上方模型配置折叠区的道具说明。不使用续命卡。
 - **操作边界**：不要同时运行两个启动器，也不要在答题时手动切页。程序不会自动点击「取消匹配」或「邀请好友」。
@@ -159,7 +167,7 @@ VISION_NAME=支持读图的模型名称
 uv sync
 ```
 
-双击 `首次配置.bat` 填写 `.env`，再使用上述启动器；也可以从命令行启动：
+Windows 双击 `首次配置.bat` 填写 `.env`，再使用上述启动器；也可以从命令行启动：
 
 ```powershell
 uv run weread-quiz pk
@@ -167,7 +175,21 @@ uv run weread-quiz daily --route daily-days
 uv run weread-quiz daily --route daily-coins
 ```
 
+macOS 在终端中执行：
+
+```sh
+uv sync
+./首次配置.command
+./启动PK.command
+```
+
+每日一答可双击相应 `.command` 启动，也可从终端运行 `uv run weread-quiz daily --route daily-days` 或 `uv run weread-quiz daily --route daily-coins`。首次运行前需完成上方列出的系统权限授权。
+
 只识别、不点击时使用 `uv run weread-quiz pk --dry-run` 或 `uv run weread-quiz daily --dry-run`，需先手动进入答题页。PK 详细日志使用 `uv run weread-quiz pk --trace`。
+
+### 运行状态与日志
+
+启动后，关键状态会带时间戳实时显示在终端，并同步写入本局 `run.log`。日志会区分窗口定位、路线导航、确认答题页、题目与选项识别、所选答案、点击/跳过结果、答后反馈及结算；导航入口点击成功不代表已经开始答题。发生异常时，终端会显示异常类型、运行记录目录、可用的最新截图路径和建议操作。截图与详细诊断位于 `data/runs/<模式>/<时间戳>/`。状态日志不会写入 API 密钥、认证头或原始请求凭据。
 
 ## 开发与验证
 
@@ -180,7 +202,7 @@ uv run pytest
 uv run python tools/build_release.py
 ```
 
-测试为离线回归，不需要真实微信和外网；构建产物为 `dist/weread-quiz-v*-win64.zip`。推送 `v*` tag 会触发 GitHub Actions 自动构建与发布。
+测试为离线回归，不需要真实微信和外网；macOS 与 Windows CI 都运行测试，Windows 构建产物为 `dist/weread-quiz-v*-win64.zip`。推送 `v*` tag 会触发 GitHub Actions 自动构建 Windows 包并发布。
 
 </details>
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 
 import pytest
 
@@ -27,24 +28,28 @@ def _struct(vk_code: int):
     return info, ctypes.addressof(info)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook")
 def test_esc_keydown_triggers_abort():
     info, address = _struct(0x1B)
     abort._hook(0, abort._WM_KEYDOWN, address)
     assert abort.requested()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook")
 def test_other_key_does_not_trigger():
     info, address = _struct(0x41)
     abort._hook(0, abort._WM_KEYDOWN, address)
     assert not abort.requested()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook")
 def test_keyup_does_not_trigger():
     info, address = _struct(0x1B)
     abort._hook(0, 0x0101, address)  # WM_KEYUP
     assert not abort.requested()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook")
 def test_check_raises_after_esc():
     info, address = _struct(0x1B)
     abort._hook(0, abort._WM_KEYDOWN, address)
@@ -54,6 +59,11 @@ def test_check_raises_after_esc():
 
 def test_check_is_silent_before_esc():
     abort.check()  # 不抛异常
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS stop behavior")
+def test_start_returns_false_on_macos():
+    assert abort.start() is False
 
 
 def test_click_box_checks_abort(monkeypatch):

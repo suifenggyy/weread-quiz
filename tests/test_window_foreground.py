@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from weread_quiz.models import Rect
@@ -14,6 +16,7 @@ def test_invalid_handle_is_reported_not_raised():
     assert foreground.clear_topmost(0) is False
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows window API")
 def test_roundtrip_on_a_real_window():
     """置顶 → 查询 → 还原，状态要真的变回去。"""
     from weread_quiz.window.finder import list_windows
@@ -35,6 +38,7 @@ def test_roundtrip_on_a_real_window():
     assert foreground.is_topmost(host.hwnd) == original
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console API")
 def test_console_is_moved_only_when_it_covers_the_window():
     """控制台压着小程序窗口就挪开；压不着就别动它。"""
     hwnd = foreground.console_hwnd()

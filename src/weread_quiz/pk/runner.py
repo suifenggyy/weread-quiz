@@ -9,7 +9,7 @@ from .. import abort
 from ..answer_feedback import SAMPLE_OFFSETS, AnswerFeedback
 from .buttons import find_option_buttons, pick_button
 from ..capture import BLANK_REFRESH_ROUNDS, grab_screen, is_blank_frame
-from ..click import click_box
+from ..click import click_box, park_pointer_if_over
 from ..errors import (
     AnswerUnavailable,
     NotAQuestionScreen,
@@ -22,7 +22,7 @@ from pyautogui import FailSafeException
 from .screen import (
     has_answer_reveal, has_rendered_stem, has_score_row, is_new_question,
     is_question_screen, is_same_question, looks_like_question_template,
-    progress_cache_mask, progress_cache_changed,
+    progress_cache_mask, progress_cache_changed, same_question_diff,
 )
 from .budget import PKQuestionBudget, _IMAGE_PATH_MIN_BUDGET, _TEXT_PATH_TIMEOUT, text_path_timeout
 from .number import parse_progress_text, read_question_number
@@ -32,6 +32,7 @@ from ..vision import VisionQuestion, VisionService, is_question, PROMPT_PK
 from ..usage import (
     PhaseTotals,
     Stopwatch,
+    emit_status,
     log_usage,
     safe_log,
     usage_since,
@@ -142,6 +143,7 @@ class PKCaptureContext:
     final_frame: object | None = None
     # 渐隐会让像素判据失效，但转场起点仍可能读出更晚更新的比分。
     final_transition_frame: object | None = None
+    timeout_screenshot: object | None = None
 
     def reset(self) -> None:
         self.captured_at = None
@@ -154,6 +156,7 @@ class PKCaptureContext:
         self.progress_total = None
         self.final_frame = None
         self.final_transition_frame = None
+        self.timeout_screenshot = None
 
 
 def _store_progress(context, text: str) -> None:
@@ -512,12 +515,14 @@ def wait_for_question(region, vision, timeout: float = 120.0, verbose: bool = Tr
     )
     # 在任何 OCR 前记下首次采集到候选帧的时刻。
     first_visual_at: float | None = None
+    last_image = None
     totals = PhaseTotals()
     while time.time() < deadline:
         abort.check()
         captured_at = time.monotonic()
         gate_started = time.perf_counter()
         image = grab_screen(region)
+        last_image = image
         polls += 1
         # 等待期间每 10 秒说一句话 —— 干等两分钟什么日志都不出，
         # 用户只能对着屏幕猜程序是不是死了。
@@ -830,6 +835,13 @@ def wait_for_question(region, vision, timeout: float = 120.0, verbose: bool = Tr
         if polls and not model_calls:
             print(f"  ⚠ 像素门控拦下了全部 {polls} 轮，模型一次没被调用 —— "
                   f"判据可能已失效或界面改版了")
+    if capture_context is not None and last_image is not None and recorder is not None:
+        try:
+            capture_context.timeout_screenshot = recorder.shot(
+                "first_question_timeout", image=last_image
+            )
+        except Exception as exc:  # noqa: BLE001 - 留证失败不能掩盖等待结果
+            safe_log(recorder, f"截图失败（first_question_timeout）：{type(exc).__name__}")
     return None, None
 
 
@@ -862,6 +874,7 @@ def _guess_after_timeout(region, image, question, skip, guess_on_failure,
     reuse_progress = has_progress and same_question
     recorded = (question or local_read) if same_question else None
     click_box(box, region, pause=0.15)
+    park_pointer_if_over(region, [box])
     if feedback is not None:
         feedback.last_question = _is_last_question(progress_text)
         feedback.start(fresh, box)
@@ -988,6 +1001,19 @@ def _read_by_image(vision, image, deadline, capture_context, *, budget=None):
     return question
 
 
+def _log_screen_changed(recorder, question_no: int, image, fresh) -> None:
+    """同题校验失败时记下差异并保存点击前帧；留证失败不影响跳过。"""
+    if recorder is None:
+        return
+    try:
+        safe_log(recorder, f"第 {question_no} 题同题校验差异：{same_question_diff(image, fresh)}")
+        recorder.shot(f"q{question_no:02d}_changed", image=fresh)
+    except FailSafeException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 诊断失败不影响跳过
+        safe_log(recorder, f"第 {question_no} 题差异留证失败（{type(exc).__name__}）")
+
+
 def answer_one_question(
     region,
     vision: VisionService,
@@ -1078,6 +1104,8 @@ def answer_one_question(
             watch.mark("抓屏")
         if captured_at is None:
             return skip("capture_time_unknown")
+        if question is None:
+            emit_status(recorder, f"第 {question_no} 轮：正在读取题干和选项")
         if (ocr_read is not None
                 and (not ocr_read.options
                      or any(not text.strip() for text in ocr_read.options)
@@ -1213,7 +1241,16 @@ def answer_one_question(
         try:
             fresh = grab_screen(region)
             same = is_same_question(image, fresh)
+            if not same and not expired() and park_pointer_if_over(region, boxes):
+                if expired():
+                    return skip("capture_expired", error)
+                fresh = grab_screen(region)
+                if expired():
+                    return skip("capture_expired", error)
+                same = not has_answer_reveal(fresh) and is_same_question(image, fresh)
+                safe_log(recorder, f"第 {question_no} 轮移开指针后复核：{'通过' if same else '未通过'}")
             if not same:
+                _log_screen_changed(recorder, question_no, image, fresh)
                 return skip("screen_changed", error)
             fresh_boxes = find_option_buttons(fresh)
             box = pick_button(fresh_boxes, answer)
@@ -1235,7 +1272,19 @@ def answer_one_question(
             error = error or "识别超时，已蒙第一个按钮"
             watch.mark("超时蒙题")
         # 不在校验异常捕获范围内；点击失败和紧急停止必须交给调用方。
+        known_number = getattr(capture_context, "question_no", None)
+        label = (f"第 {known_number} 题" if known_number is not None
+                 else f"第 {question_no} 轮")
+        chosen = (question.options[answer]
+                  if answer < len(question.options) else f"第 {answer + 1} 个按钮")
+        emit_status(
+            recorder,
+            f"{label}点击前同题复核通过；即将点击「{chosen}」"
+            f"{'（蒙答）' if guessed else ''}",
+        )
         click_box(box, region, pause=0.15)
+        park_pointer_if_over(region, [box])
+        emit_status(recorder, f"{label}点击已发送；正在等待答后反馈")
         if feedback is not None:
             feedback.last_question = _is_last_question(current_progress_text())
             feedback.start(fresh, box)
@@ -1451,6 +1500,62 @@ def run_pk(
     ocr_fallback_seconds: float | None = None,
     refresh=None,
 ) -> PKReport:
+    emit_status(recorder, "正在等待 PK 匹配和首题；答题尚未开始")
+    report = _run_pk(
+        region,
+        vision,
+        max_questions=max_questions,
+        guess_on_failure=guess_on_failure,
+        recorder=recorder,
+        verbose=verbose,
+        next_question_delay=next_question_delay,
+        ocr=ocr,
+        ocr_fallback_seconds=ocr_fallback_seconds,
+        refresh=refresh,
+    )
+    if report.outcome == "error" and not report.questions:
+        emit_status(
+            recorder,
+            f"答题尚未开始：{report.error}请在小程序中点「自动匹配」或"
+            "「邀请好友」，再检查页面、截图和 run.log 后重试。",
+        )
+    elif report.outcome == "questions_exhausted" and report.error:
+        emit_status(
+            recorder,
+            f"PK 轮数上限：{report.error}；对局尚未结束，已作答 "
+            f"{report.answered} 题。请确认微信当前页面后手动继续或重新运行。",
+        )
+    elif report.outcome == "interrupted":
+        emit_status(
+            recorder,
+            f"PK 答题中止：已处理 {len(report.questions)} 轮。"
+            "请检查截图和 run.log，确认当前微信页面状态后再重试。",
+        )
+    else:
+        score = (f"；最终比分 {report.score[0]}:{report.score[1]}"
+                 if report.score else "")
+        verdict = report.final.get("result") if report.final else None
+        final = f"；结算结果 {verdict}" if verdict else ""
+        emit_status(
+            recorder,
+            f"PK 对局结束：{report.outcome}；已作答 {report.answered} 题"
+            f"{score}{final}。",
+        )
+    return report
+
+
+def _run_pk(
+    region,
+    vision: VisionService,
+    max_questions: int = _MAX_QUESTIONS,
+    guess_on_failure: bool = True,
+    recorder=None,
+    verbose: bool = True,
+    next_question_delay: float | None = None,
+    ocr=None,
+    ocr_fallback_seconds: float | None = None,
+    refresh=None,
+) -> PKReport:
     """跑完一局 PK。"""
     report = PKReport()
     watch = Stopwatch(recorder)
@@ -1469,10 +1574,21 @@ def run_pk(
                                           refresh=refresh)
     if current is None:
         report.outcome = "error"
-        report.error = "没等到答题界面。请确认小程序已点『自动匹配』或『邀请好友」。"
+        screenshot = capture_context.timeout_screenshot
+        run_dir = getattr(recorder, "run_dir", None)
+        evidence = (f"最新截图：{screenshot}。" if screenshot is not None
+                    else "没有保存到可用截图。")
+        location = f"运行目录：{run_dir}。" if run_dir is not None else ""
+        report.error = (
+            "没等到答题界面。请确认小程序已点『自动匹配』或『邀请好友』。"
+            f"{evidence}{location}"
+        )
         if recorder:
             safe_log(recorder, "没等到答题界面")
         return report
+    number = capture_context.question_no
+    label = f"第 {number} 题" if number is not None else "首题（题号未读到）"
+    emit_status(recorder, f"已确认 PK 答题页；正在识别{label}")
 
     for question_no in range(1, max_questions + 1):
         abort.check()
@@ -1522,7 +1638,13 @@ def run_pk(
 
         report.questions.append(result)
         skipped = result.get("skipped", False)
-        if not skipped:
+        if skipped:
+            reason = {
+                "screen_changed": "点击前题面已变化",
+                "capture_time_unknown": "截图采集时间未知",
+                "capture_expired": "截图已过期",
+            }.get(result.get("reason"), "题面或答案校验未通过")
+        else:
             report.answered += 1
         if result.get("guessed") and result.get("ui_number_text") is not None:
             ui_number = result.get("ui_number")
@@ -1543,8 +1665,10 @@ def run_pk(
             result["ui_number"] = ui_number
             result["ui_total"] = ui_total
             result["ui_number_text"] = number_text.strip()
+        label = f"第 {ui_number} 题" if ui_number else f"第 {question_no} 轮"
+        if skipped:
+            emit_status(recorder, f"{label}已跳过，未点击；原因：{reason}")
         if recorder:
-            label = f"第 {ui_number} 题" if ui_number else f"第 {question_no} 轮"
             if skipped:
                 safe_log(recorder, f"{label} {result['stem']} → "
                          f"跳过（{result['reason']}），未点击")
@@ -1553,6 +1677,19 @@ def run_pk(
                           if result['answer'] < len(result['options']) else '?')
                 safe_log(recorder, f"{label} {result['stem']} → {chosen}"
                          f"{'（蒙的）' if result.get('guessed') else ''}，已点击")
+        options = list(result.get("options") or [])
+        answer = result.get("answer")
+        if not skipped:
+            choice = (options[answer] if isinstance(answer, int)
+                      and 0 <= answer < len(options) else
+                      f"第 {answer + 1} 个按钮" if isinstance(answer, int) else "未取得")
+            emit_status(
+                recorder,
+                f"{label}识别完成：题干「{result.get('stem', '')}」；"
+                f"选项 {options}；"
+                f"{'蒙答选择' if result.get('guessed') else '模型选择'}「{choice}」"
+                f"{'（蒙答）' if result.get('guessed') else ''}",
+            )
 
         # 跳过说明界面没正常推进（多半是半渲染帧被拦下），多等一会儿
         # 再看，比立刻抓一帧更可能撞上真正的下一题。
@@ -1561,6 +1698,7 @@ def run_pk(
             delay = _NEXT_QUESTION_DELAY
         if skipped:
             delay = max(delay, _SKIP_QUESTION_DELAY)
+        emit_status(recorder, f"{label}处理完成；正在等待下一题或结算页")
         current, question = wait_for_next_question(
             region, current, watch=watch, capture_context=capture_context, delay=delay,
             feedback=feedback, ocr=ocr, recorder=recorder,
@@ -1593,16 +1731,29 @@ def run_pk(
         if not tiebreak_notified and "最后一题" in (result.get("ui_number_text") or ""):
             # 「最后一题」之后界面还在出题 —— 平局加时赛，接着答。
             tiebreak_notified = True
-            if verbose:
-                print("  「最后一题」之后界面仍出题 —— 平局加时赛，继续")
-            if recorder:
-                safe_log(recorder, f"第 {question_no} 轮（最后一题）之后界面仍出题，"
-                                   "判定为平局加时赛，继续答题")
+            emit_status(
+                recorder,
+                f"第 {question_no} 轮「最后一题」之后界面仍出题；"
+                "判定为平局加时赛，继续答题",
+            )
 
     if report.questions and current is not None:
         # 轮次用尽时界面还是答题页 —— 对局没结束，不能当成"答完了"。
         report.error = (f"已达轮次上限 {max_questions} 轮，界面仍是答题页"
                         "（对局未结束）")
+        report.outcome = "questions_exhausted"
+        if recorder:
+            try:
+                screenshot = recorder.shot("round_limit_active", image=current)
+            except Exception as exc:  # noqa: BLE001 - 留证失败不能更改对局状态
+                screenshot = None
+                safe_log(recorder, f"截图失败（round_limit_active）：{type(exc).__name__}")
+            run_dir = getattr(recorder, "run_dir", None)
+            if screenshot is not None:
+                report.error += f"。当前答题页截图：{screenshot}"
+            if run_dir is not None:
+                report.error += f"。运行目录：{run_dir}"
+        return report
     report.outcome = "questions_exhausted"
     _read_final(region, report, vision, recorder, verbose,
                 capture_context=capture_context)
@@ -1618,6 +1769,7 @@ def _read_final(region, report: PKReport, vision, recorder, verbose: bool, *,
     """
     from ..result import read_result
 
+    emit_status(recorder, "对局答题阶段结束；正在读取结算页和最终比分")
     time.sleep(1.5)  # 等结算页动画播完
     image = grab_screen(region)
     if recorder:
@@ -1636,6 +1788,13 @@ def _read_final(region, report: PKReport, vision, recorder, verbose: bool, *,
         report.outcome = "victory" if verdict == "胜利" else "defeat"
     if recorder:
         safe_log(recorder, f"结算：{verdict or '未识别'}，奖励积分：{report.final.get('score') or '未读到'}")
+    score_text = (f"{report.score[0]}:{report.score[1]}"
+                  if report.score else "未读到")
+    emit_status(
+        recorder,
+        f"结算读取完成：结果 {verdict or '未识别'}；最终比分 {score_text}；"
+        f"奖励积分 {report.final.get('score') or '未读到'}",
+    )
     if verbose:
         print(f"\n结算页：{verdict or '未识别（未读到明确胜负或奖励积分）'}")
         if report.final.get("title"):

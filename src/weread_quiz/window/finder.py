@@ -3,35 +3,17 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 from ctypes import wintypes
-from dataclasses import dataclass
 
 from ..errors import WindowNotFound
 from ..models import Rect
+from .types import WindowInfo
 
 _WECHAT_TITLE_KEYWORDS = ("微信", "WeChat")
 
 # 宿主窗口标题的长度上限。超过这个长度的一定是浏览器标签页，不是宿主窗口。
 _MAX_TITLE_LEN = 12
-
-
-@dataclass(frozen=True)
-class WindowInfo:
-    """一个顶层窗口的快照。"""
-
-    hwnd: int
-    title: str
-    left: int = 0
-    top: int = 0
-    width: int = 0
-    height: int = 0
-
-    @property
-    def area(self) -> int:
-        return self.width * self.height
-
-    def to_rect(self) -> Rect:
-        return Rect(left=self.left, top=self.top, width=self.width, height=self.height)
 
 
 def _is_visible(hwnd: int) -> bool:
@@ -70,7 +52,7 @@ def _callback(hwnd: int, _param) -> bool:
         return True
     _COLLECTED.append(
         WindowInfo(
-            hwnd=hwnd,
+            handle=hwnd,
             title=title,
             left=rect.left,
             top=rect.top,
@@ -84,13 +66,22 @@ def _callback(hwnd: int, _param) -> bool:
 _COLLECTED: list[WindowInfo] = []
 
 
-def list_windows() -> list[WindowInfo]:
+def _list_windows_windows() -> list[WindowInfo]:
     """枚举所有可见且有标题的顶层窗口。"""
     global _COLLECTED
     _COLLECTED = []
     enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     ctypes.windll.user32.EnumWindows(enum_proc(_callback), 0)
     return list(_COLLECTED)
+
+
+def list_windows() -> list[WindowInfo]:
+    """枚举当前平台上的可见窗口。"""
+    if sys.platform == "darwin":
+        from .finder_macos import list_windows as list_macos_windows
+
+        return list_macos_windows()
+    return _list_windows_windows()
 
 
 _MINIPROGRAM_TITLE = "微信读书"
@@ -101,9 +92,14 @@ def pick_largest_wechat(windows: list[WindowInfo]) -> WindowInfo | None:
     candidates = [
         w
         for w in windows
-        if w.title
-        and len(w.title.strip()) <= _MAX_TITLE_LEN
-        and any(k in w.title for k in _WECHAT_TITLE_KEYWORDS)
+        if (
+            any(k in w.owner_name for k in _WECHAT_TITLE_KEYWORDS)
+            or (
+                w.title
+                and len(w.title.strip()) <= _MAX_TITLE_LEN
+                and any(k in w.title for k in _WECHAT_TITLE_KEYWORDS)
+            )
+        )
     ]
     if not candidates:
         return None
