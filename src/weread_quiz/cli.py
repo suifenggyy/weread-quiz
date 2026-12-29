@@ -276,6 +276,30 @@ def _capture_region(window):
     return window.to_rect()
 
 
+class _WindowTracker:
+    """跟踪整窗抓屏的小程序窗口；嵌入式画面（暗区检测得到的区域）不跟踪。"""
+
+    def __init__(self, host, region) -> None:
+        self.host = host
+        self._follow = region == host.to_rect()
+
+    def relocate(self):
+        if not self._follow:
+            return None
+        from .window.finder import relocate_window
+
+        window = relocate_window(self.host)
+        if window is None:
+            return None
+        self.host = window
+        return window.to_rect()
+
+    def refresh(self) -> None:
+        from .window.foreground import refresh_window
+
+        refresh_window(self.host)
+
+
 def _cmd_clean(keep_days: int, dry_run: bool) -> int:
     from .clean import clean
     from .config import DATA_DIR
@@ -420,6 +444,7 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
               f"，置信度阈值 {daily_threshold:.2f}")
         print()
 
+        tracker = _WindowTracker(host, region)
         daily_cfg = DailyConfig(
             region=region,
             vision=reader,
@@ -428,7 +453,8 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
             dry_run=dry_run,
             ocr=terminal_ocr,
             use_props_on_failure=getattr(cfg, "daily_use_props_on_failure", False),
-            refresh=lambda: refresh_window(host),
+            refresh=tracker.refresh,
+            relocate=tracker.relocate,
         )
         if not dry_run:
             # 正式模式才推进 —— dry-run 需要用户已经手动停在答题页。

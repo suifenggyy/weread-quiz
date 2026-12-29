@@ -87,9 +87,8 @@ def list_windows() -> list[WindowInfo]:
 _MINIPROGRAM_TITLE = "微信读书"
 
 
-def pick_largest_wechat(windows: list[WindowInfo]) -> WindowInfo | None:
-    """优先精确标题「微信读书」的小程序窗口；否则从可用微信窗口中选面积最大的。"""
-    candidates = [
+def _wechat_candidates(windows: list[WindowInfo]) -> list[WindowInfo]:
+    return [
         w
         for w in windows
         if (
@@ -101,6 +100,29 @@ def pick_largest_wechat(windows: list[WindowInfo]) -> WindowInfo | None:
             )
         )
     ]
+
+
+def relocate_window(previous: WindowInfo,
+                    windows: list[WindowInfo] | None = None) -> WindowInfo | None:
+    """跟踪启动时选中的小程序窗口的当前位置。
+
+    同句柄优先；句柄消失（进入游戏时小程序换了窗口）时，取尺寸最接近的
+    竖屏微信窗口。找不到返回 None，调用方保持原区域。
+    """
+    windows = list_windows() if windows is None else windows
+    for window in windows:
+        if window.handle == previous.handle:
+            return window
+    portrait = [w for w in _wechat_candidates(windows) if 0 < w.width < w.height]
+    if not portrait:
+        return None
+    return min(portrait, key=lambda w: (abs(w.width - previous.width)
+                                        + abs(w.height - previous.height), -w.area))
+
+
+def pick_largest_wechat(windows: list[WindowInfo]) -> WindowInfo | None:
+    """优先精确标题「微信读书」的小程序窗口；否则从可用微信窗口中选面积最大的。"""
+    candidates = _wechat_candidates(windows)
     if not candidates:
         return None
     miniprogram = [w for w in candidates if w.title.strip() == _MINIPROGRAM_TITLE]

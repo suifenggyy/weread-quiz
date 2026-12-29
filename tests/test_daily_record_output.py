@@ -217,3 +217,34 @@ def test_revive_log_distinguishes_no_click_from_wrong_answer(
         assert report.answered == 1 and len(desktop[1]) == 1
         assert "答错" in report.summary()
         assert any("（点击完成）" in message for message in recorder.messages)
+
+
+def test_first_question_wait_follows_moved_window(monkeypatch, clock):
+    """进入游戏后小程序窗口挪了位置：等首题要改按新位置抓屏，而不是一直抓旧区域。"""
+    from weread_quiz.daily import screen
+
+    moved = Rect(2445, 540, 414, 780)
+    question = Image.new("RGB", (430, 810), "blue")
+    elsewhere = Image.new("RGB", (430, 810), "gray")
+    regions = []
+
+    def grab(region):
+        regions.append(region)
+        return question if region == moved else elsewhere
+
+    monkeypatch.setattr(daily, "grab_screen", grab)
+    monkeypatch.setattr(daily, "is_blank_frame", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_screen", lambda image: image is question)
+    monkeypatch.setattr(screen, "has_rendered_stem", lambda _image: True)
+    monkeypatch.setattr(daily, "has_answer_reveal", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_stable", lambda a, b: True)
+    recorder = _Recorder()
+    cfg = daily.DailyConfig(Rect(2499, 559, 414, 780), object(), verbose=False,
+                            recorder=recorder, relocate=lambda: moved)
+
+    found, _ = daily.wait_for_question(cfg, timeout=10.0)
+
+    assert found is question
+    assert cfg.region == moved
+    assert regions[0] == Rect(2499, 559, 414, 780)
+    assert any("小程序窗口位置变化" in message for message in recorder.messages)

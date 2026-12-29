@@ -103,3 +103,18 @@ def test_find_wechat_window_raises_when_no_candidate(monkeypatch):
 
     with pytest.raises(WindowNotFound):
         finder.find_wechat_window()
+
+
+def test_relocate_window_prefers_same_handle_then_closest_portrait():
+    previous = WindowInfo(handle=1, title="微信读书", left=2499, top=559,
+                          width=414, height=780, owner_name="微信")
+    moved = WindowInfo(handle=1, title="", left=2445, top=540,
+                       width=414, height=780, owner_name="微信")
+    main = WindowInfo(handle=2, title="微信", left=0, top=0,
+                      width=1200, height=800, owner_name="微信")
+    assert finder.relocate_window(previous, [main, moved]) == moved
+
+    reopened = WindowInfo(handle=3, title="", left=2445, top=540,
+                          width=414, height=780, owner_name="微信")
+    assert finder.relocate_window(previous, [main, reopened]) == reopened
+    assert finder.relocate_window(previous, [main]) is None

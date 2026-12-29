@@ -62,6 +62,10 @@ _LOCAL_FALLBACK_SECONDS = 3.0
 
 # 等待进入答题界面的总超时
 _WAIT_QUESTION_TIMEOUT = 120.0
+# 等首题时多少秒还没进题面就留一张途中截图
+_WAIT_PROBE_SECONDS = 10.0
+# 等首题时每隔几轮重新定位一次小程序窗口
+_RELOCATE_EVERY_POLLS = 4
 
 # 轮询间隔
 _POLL_INTERVAL = 0.25
@@ -128,6 +132,8 @@ class DailyConfig:
     ocr: object | None = None
     # 抓到空白帧时的急救回调（重新激活小程序窗口）。
     refresh: object | None = None
+    # 重新定位小程序窗口，返回当前区域（Rect）或 None（保持原区域）。
+    relocate: object | None = None
     use_props_on_failure: bool = False
     # 道具使用记录。**点击之前就记账** —— 点击抛异常时也要留下痕迹。
     prop_uses: list = field(default_factory=list)
@@ -137,6 +143,28 @@ class DailyConfig:
         for attr in ("left", "top", "width", "height"):
             if not hasattr(self.region, attr):
                 raise TypeError(f"DailyConfig.region 缺少 {attr} 属性")
+
+
+def _region_text(region) -> str:
+    return f"{region.width}×{region.height} @({region.left},{region.top})"
+
+
+def _follow_window(cfg: DailyConfig) -> bool:
+    """窗口被移动或换了窗口时改按新位置抓屏；返回区域是否变化。"""
+    if cfg.relocate is None:
+        return False
+    try:
+        rect = cfg.relocate()
+    except Exception as exc:  # noqa: BLE001 - 定位失败保持原区域
+        safe_log(cfg.recorder, f"重新定位小程序窗口失败：{exc}")
+        return False
+    if rect is None or all(getattr(rect, name) == getattr(cfg.region, name)
+                           for name in ("left", "top", "width", "height")):
+        return False
+    safe_log(cfg.recorder, f"小程序窗口位置变化：{_region_text(cfg.region)} → "
+                           f"{_region_text(rect)}，改按新位置抓屏")
+    cfg.region = rect
+    return True
 
 
 def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
@@ -156,6 +184,7 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
     previous = None
     rejected_since = None
     fallback_used = False
+    probe_saved = False
     # 连续读到空白帧的轮数（窗口还没把内容画出来）。
     blank_rounds = 0
     last_image = None
@@ -190,6 +219,12 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
         if not ready:
             previous = None
             rejected_since = None
+            if not probe_saved and time.monotonic() - started >= _WAIT_PROBE_SECONDS:
+                # 超时截图只是最后一帧；留一张等待途中的画面供排查。
+                probe_saved = True
+                _safe_shot(cfg, "first_question_waiting", image)
+            if context.polls % _RELOCATE_EVERY_POLLS == 0:
+                _follow_window(cfg)
         elif previous is not None and is_question_stable(previous, image):
             context.captured_at = captured_at
             if not local_available:
