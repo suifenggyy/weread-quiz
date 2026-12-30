@@ -292,6 +292,49 @@ def test_progress_line_tolerates_taller_macos_window():
     assert screen.is_question_screen(scaled)
 
 
+def test_real_macos_tilted_two_line_question_is_recognized():
+    """macOS 实拍：题号行在 y214..225（固定带 y200..210 一个像素都碰不到），题干两行。"""
+    from pathlib import Path
+    from weread_quiz.daily import screen
+    from weread_quiz.daily.buttons import find_option_buttons
+
+    fixtures = Path(__file__).parent / "fixtures"
+    image = Image.open(fixtures / "daily_macos_tilted_two_line.png").convert("RGB")
+
+    top, bottom = screen.find_progress_band(image)
+    assert 210 <= top <= 216 and 222 <= bottom <= 228
+    assert len(find_option_buttons(image)) == 2
+    assert screen.is_question_screen(image) and screen.has_rendered_stem(image)
+
+    revive = Image.open(fixtures / "daily_macos_revive.png").convert("RGB")
+    assert screen.find_progress_band(revive) is None
+    assert not screen.is_question_screen(revive)
+
+
+def test_first_question_wait_accepts_frame_when_ocr_reads_number(monkeypatch, clock):
+    """学 PK：像素门控不过时 OCR 题号行，读出第N题就开始答题，而不是等到超时。"""
+    frame = Image.new("RGB", (430, 810), "navy")
+    monkeypatch.setattr(daily, "grab_screen", lambda _region: frame)
+    monkeypatch.setattr(daily, "is_blank_frame", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_screen", lambda _image: False)
+    monkeypatch.setattr(daily, "has_answer_reveal", lambda _image: False)
+    reads = []
+
+    class Vision:
+        def read_progress_number(self, image):
+            reads.append(image)
+            return 1 if len(reads) >= 2 else None
+
+    recorder = _Recorder()
+    cfg = daily.DailyConfig(Rect(0, 0, 414, 780), Vision(), verbose=False, recorder=recorder)
+
+    found, question = daily.wait_for_question(cfg, timeout=10.0)
+
+    assert found is frame and question is None
+    assert len(reads) == 2
+    assert any("OCR 读到题号第1题" in m for m in recorder.messages)
+
+
 def test_first_question_wait_records_gate_diagnostics(monkeypatch, clock):
     other = Image.new("RGB", (430, 810), "black")
     monkeypatch.setattr(daily, "grab_screen", lambda _region: other)
@@ -301,5 +344,5 @@ def test_first_question_wait_records_gate_diagnostics(monkeypatch, clock):
     daily.wait_for_question(cfg, timeout=3.0)
 
     diagnostics = [m for m in recorder.messages if m.startswith("首题等待诊断")]
-    assert diagnostics and "题号带固定=" in diagnostics[0] and "按钮=0" in diagnostics[0]
+    assert diagnostics and "题号行=无" in diagnostics[0] and "按钮=0" in diagnostics[0]
     assert "截图=未保存" in diagnostics[0]

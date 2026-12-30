@@ -8,8 +8,11 @@ from ..button_contours import find_contour_bands
 from ..errors import WqError
 from ..models import Rect
 
-_OPTION_TOP = 295
-_OPTION_BOTTOM = 540
+# 选项搜索区间。按钮位置随题干行数和卡片倾斜浮动：Windows 单行题干首个按钮
+# 在 y306，macOS 两行题干且卡片倾斜时在 y344，四个选项可延到 y600 附近。
+# 下沿 610 之下是道具卡（跳题卡/换题卡），不能进来。
+_OPTION_TOP = 260
+_OPTION_BOTTOM = 610
 
 # 横向搜索范围：覆盖整张图可点区域。
 _BUTTON_LEFT = 30

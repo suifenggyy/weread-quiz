@@ -65,6 +65,7 @@ _WAIT_QUESTION_TIMEOUT = 120.0
 # 等首题时多少秒还没进题面就留一张途中截图
 # 首题等待留证：前 20s 每秒一张截图+门控明细，之后每 5s 一次，最多 40 张。
 _DIAG_DENSE_SECONDS = 20.0
+_OCR_GATE_FALLBACK_INTERVAL = 1.0
 _DIAG_DENSE_INTERVAL = 1.0
 _DIAG_SPARSE_INTERVAL = 5.0
 _DIAG_MAX_SHOTS = 40
@@ -228,6 +229,10 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
     totals = PhaseTotals()
     local = getattr(cfg.vision, "read_question_local", None)
     local_available = callable(local) and getattr(cfg.vision, "local_ocr_available", None) is not False
+    read_number = getattr(cfg.vision, "read_progress_number", None)
+    if not callable(read_number) or getattr(cfg.vision, "local_ocr_available", None) is False:
+        read_number = None
+    number_at = None
 
     def finish(image=None, question=None):
         safe_log(cfg.recorder, f"等待阶段明细：{totals.format()}"
@@ -266,6 +271,26 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
         if not ready:
             previous = None
             rejected_since = None
+            # 学 PK：像素门控没过不等于不是题面（窗口尺寸/卡片倾斜都会让几何判断落空）。
+            # 隔一阵直接 OCR 题号行，读出"第N题"就按题面处理。
+            if (read_number is not None and not reveal and blank_rounds == 0
+                    and (number_at is None or captured_at - number_at >= _OCR_GATE_FALLBACK_INTERVAL)):
+                number_at = captured_at
+                number_started = time.monotonic()
+                try:
+                    number = read_number(image)
+                except Exception as exc:  # noqa: BLE001 - 兜底失败不能打断等待
+                    number = None
+                    safe_log(cfg.recorder, f"等待：题号兜底 OCR 出错（{type(exc).__name__}: {exc}）")
+                finally:
+                    totals.add("题号OCR兜底", time.monotonic() - number_started, unit="次")
+                if number is not None and time.monotonic() < deadline:
+                    safe_log(cfg.recorder, f"首题：像素门控未过（题面={screen_ok} 题干={stem_ok}），"
+                                           f"OCR 读到题号第{number}题，按题面处理")
+                    _safe_shot(cfg, "first_ocr_fallback", image)
+                    context.captured_at = captured_at
+                    context.confirmed_at = time.monotonic()
+                    return finish(image)
             if context.polls % _RELOCATE_EVERY_POLLS == 0:
                 _follow_window(cfg)
                 _keep_window_visible(cfg)

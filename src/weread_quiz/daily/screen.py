@@ -118,31 +118,56 @@ def has_answer_reveal(image: Image.Image) -> bool:
     return bool((highlighted.sum(axis=1) > _HIGHLIGHT_ROW_PIXELS).sum() >= _HIGHLIGHT_MIN_ROWS)
 
 
-_PROGRESS_BAND = (200, 211)
 _PROGRESS_WHITE = 180
 _PROGRESS_MIN_PIXELS = 100
-# Windows 样本题号恰好占满 y200..210；macOS 窗口更高、内容整体放大约 2%~4%，
-# 题号会下移几个像素。题号带允许上下滑动，但下沿不碰到 y231 起的题干。
-_PROGRESS_SLIDE = (-8, 14)
+# 题号行字小且短（实测 300..384 像素）；大字标题/题干一行都在 1200 以上。
+_PROGRESS_MAX_PIXELS = 1000
+# 题号行（"第2题 · 共12题"）位置不固定：Windows 在 y201..209，macOS 窗口更高、
+# 卡片还会倾斜，实测在 y214..225。像 PK 一样动态找：倒计时和等级徽标之下，
+# 第一条"矮的亮字行"就是题号。题干字更大（行高 ≥19），复活页标题在 y274 之后。
+_PROGRESS_SEARCH = (188, 245)
+_PROGRESS_ROW_MIN = 8
+_PROGRESS_HEIGHT = (5, 16)
 
 
-def _progress_counts(image: Image.Image) -> list[tuple[int, int]]:
-    """每个候选题号带的 (起始行, 亮像素数)。"""
+def _white_row_counts(image: Image.Image) -> np.ndarray:
     arr = np.asarray(image.convert("L"))
-    top, bottom = _PROGRESS_BAND
-    height = bottom - top
-    rows = (arr[:, _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
-    counts = []
-    for start in range(top + _PROGRESS_SLIDE[0], top + _PROGRESS_SLIDE[1] + 1):
-        if start < 0 or start + height > rows.shape[0]:
+    return (arr[:, _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
+
+
+def _text_runs(rows: np.ndarray, top: int, bottom: int,
+               minimum: int = _PROGRESS_ROW_MIN) -> list[tuple[int, int]]:
+    """[top, bottom) 内连续亮行的区间（含两端），相隔 ≤2 行的空隙视为同一行字。"""
+    runs: list[tuple[int, int]] = []
+    for y in range(max(0, top), min(bottom, rows.shape[0])):
+        if rows[y] < minimum:
             continue
-        counts.append((start, int(rows[start:start + height].sum())))
-    return counts
+        if runs and y - runs[-1][1] <= 3:
+            runs[-1] = (runs[-1][0], y)
+        else:
+            runs.append((y, y))
+    return runs
+
+
+def find_progress_band(image: Image.Image) -> tuple[int, int] | None:
+    """题号行的纵向区间（含两端）；找不到返回 None。只看几何，不做 OCR 语义确认。"""
+    rows = _white_row_counts(image)
+    low, high = _PROGRESS_HEIGHT
+    # 等级徽标"LV.5"也是矮亮字（macOS 实测 95 像素，贴着阈值），取最亮的一条。
+    best, best_pixels = None, _PROGRESS_MIN_PIXELS - 1
+    for top, bottom in _text_runs(rows, _PROGRESS_SEARCH[0], _PROGRESS_SEARCH[1] + high):
+        if top >= _PROGRESS_SEARCH[1]:
+            break
+        pixels = int(rows[top:bottom + 1].sum())
+        if (low <= bottom - top + 1 <= high and pixels <= _PROGRESS_MAX_PIXELS
+                and pixels > best_pixels):
+            best, best_pixels = (top, bottom), pixels
+    return best
 
 
 def has_progress_line(image: Image.Image) -> bool:
-    """按题号带亮色像素判断是否有题号内容；这是几何预筛，不是 OCR 语义确认。"""
-    return any(count >= _PROGRESS_MIN_PIXELS for _, count in _progress_counts(image))
+    """有没有题号行；这是几何预筛，不是 OCR 语义确认。"""
+    return find_progress_band(image) is not None
 
 
 def _row_runs(rows: np.ndarray, offset: int, minimum: int) -> list[str]:
@@ -163,12 +188,10 @@ def gate_diagnostics(image: Image.Image) -> str:
     rgb = np.asarray(image.convert("RGB"))
     gray = np.asarray(image.convert("L"))
     width, height = image.size
-    fixed = int((gray[_PROGRESS_BAND[0]:_PROGRESS_BAND[1], _BUTTON_LEFT:_BUTTON_RIGHT]
-                 >= _PROGRESS_WHITE).sum())
-    counts = _progress_counts(image)
-    best = max(counts, key=lambda item: item[1]) if counts else (None, 0)
-    white_rows = (gray[150:min(320, height), _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
-    text_runs = _row_runs(white_rows, 150, 10)
+    rows = _white_row_counts(image)
+    progress = find_progress_band(image)
+    text_runs = [f"{a}-{b}:{int(rows[a:b + 1].sum())}"
+                 for a, b in _text_runs(rows, 150, min(320, height), 10)]
     region = rgb[:, _BUTTON_LEFT:_BUTTON_RIGHT].astype(np.int16)
     R, G, B = region[:, :, 0], region[:, :, 1], region[:, :, 2]
     bright = (R + G + B) / 3
@@ -184,8 +207,8 @@ def gate_diagnostics(image: Image.Image) -> str:
         buttons = str(len(find_option_buttons(image)))
     except WqError as exc:
         buttons = f"0({str(exc)[:16]})"
-    return (f"尺寸{width}×{height} 题号带固定={fixed} 最佳=y{best[0]}:{best[1]} "
-            f"亮行={','.join(text_runs) or '无'} 题干像素={stem_text_pixels(image)} "
+    return (f"尺寸{width}×{height} 题号行={progress or '无'} "
+            f"亮行(起-止:像素)={','.join(text_runs) or '无'} 题干像素={stem_text_pixels(image)} "
             f"按钮={buttons} 揭示={has_answer_reveal(image)} "
             f"蓝灰块={';'.join(boxes[:8]) or '无'} 采样={' '.join(samples)}")
 

@@ -32,10 +32,11 @@ DEFAULT_MIN_CONFIDENCE = 0.85
 # 答题卡片的裁剪范围。裁的是"题号行 + 题干 + 选项按钮"这一整块。
 #
 # 上界 185：倒计时圆（"12"，y122）和等级（"LV.2"，y176）在上面。
-# 下界 545："这题有问题！"按钮在 y575，在下面。
+# 下界跟选项搜索区间一致；"这题有问题！"会被裁进来，但它不在任何按钮带内，
+# 也在首个按钮之下，既不会当选项也不会并进题干。
 # 横向 30..400 与按钮的横向范围一致 —— 卡片边框之外没有文字。
 _CARD_TOP = 185
-_CARD_BOTTOM = 545
+_CARD_BOTTOM = _OPTION_BOTTOM
 _CARD_LEFT = 30
 _CARD_RIGHT = 400
 
@@ -49,6 +50,11 @@ _BUTTON_TOP = _OPTION_TOP
 _BUTTON_BOTTOM = _OPTION_BOTTOM
 _BUTTON_LEFT = 30
 _BUTTON_RIGHT = 400
+
+# 终态判定里"选项区"的范围。复活页标题在 y283 左右，不能被宽松的选项搜索区间
+# 当成选项文字排除掉，所以沿用原来的窄区间。
+_TERMINAL_OPTION_TOP = 295
+_TERMINAL_OPTION_BOTTOM = 540
 
 _TEXT_PAD_V = 6
 _TEXT_LEFT = 38
@@ -173,7 +179,7 @@ def _is_option_band_line(box) -> bool:
         return False
     if not math.isfinite(center_y):
         return False
-    return _OPTION_TOP <= center_y <= _OPTION_BOTTOM
+    return _TERMINAL_OPTION_TOP <= center_y <= _TERMINAL_OPTION_BOTTOM
 
 
 def _terminal_lines(raw) -> list[tuple[str, float, tuple]]:
@@ -237,7 +243,7 @@ class DailyOcrReader(RapidOcrEngine):
             return None
         lines = self._to_image_space(result)
         options = self._map_options(lines, bands)
-        stem, has_progress, progress_no = self._split_stem(image, lines)
+        stem, has_progress, progress_no = self._split_stem(image, lines, bands)
         if options is None:
             # 结构不合法（某个带漏读，或某个带挤进两行文字）。
             # 返回一个空选项的 read：门控会因选项数对不上而拒绝它，
@@ -469,8 +475,9 @@ class DailyOcrReader(RapidOcrEngine):
             lines.append((center_y, x0, x1, y0, y1, text.strip(), float(confidence)))
         return lines
 
-    def _split_stem(self, image: Image.Image, lines):
-        """从卡片 OCR 结果里分出题干、题号行。"""
+    def _split_stem(self, image: Image.Image, lines, bands=None):
+        """从卡片 OCR 结果里分出题干、题号行；题干以首个按钮上沿为界。"""
+        stem_bottom = bands[0][0] if bands else _BUTTON_TOP
         parts: list[TextSpan] = []
         spans: list[TextSpan] = []
         has_progress = False
@@ -485,14 +492,13 @@ class DailyOcrReader(RapidOcrEngine):
                 continue
             if _is_noise(text):
                 continue
-            # 题号行之上、按钮区之下的是题干。按钮区之下还可能有
-            # "这题有问题！"之类的装饰，但卡片裁剪到 545 已经排除了。
-            if center_y < _BUTTON_TOP:
+            # 题号行之下、首个按钮之上的是题干；按钮下方的"这题有问题！"不算。
+            if center_y < stem_bottom:
                 parts.append(span)
         # 题干按画面上的阅读顺序拼，填空横线补在对应位置。
         stem = compose_stem(
             parts,
-            find_blank_lines(image, (_CARD_TOP, _BUTTON_TOP), spans),
+            find_blank_lines(image, (_CARD_TOP, stem_bottom), spans),
         )
         return stem, has_progress, progress_no
 

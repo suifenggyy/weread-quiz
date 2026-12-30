@@ -10,7 +10,12 @@ from .vision import DAILY_TOTAL_QUESTIONS
 
 _NUMBER_BAND = (196, 216)
 _NUMBER_LEFT = 0
-_NUMBER_RIGHT = 260
+_NUMBER_RIGHT = 300
+# 题号行上下留白；macOS 卡片倾斜时同一行字左右高差约 3 像素。
+_NUMBER_PAD = 5
+# 几何上找不到题号行时整条扫：覆盖等级徽标之下到题干第二行，只能走检测模式。
+_NUMBER_WIDE_BAND = (185, 300)
+_NUMBER_WIDE_RIGHT = 400
 
 # OCR 前的放大倍数。题号字很小，放大后才稳。
 _OCR_SCALE = 3
@@ -38,22 +43,31 @@ def read_question_number(image: Image.Image, ocr=None) -> int | None:
 
     识别模式读不出整条时退回检测模式（那条对噪声更稳）。
     """
-    band = image.crop(
-        (_NUMBER_LEFT, _NUMBER_BAND[0], _NUMBER_RIGHT, _NUMBER_BAND[1])
-    )
-    if band.size[1] < 8:
-        return None
-    band = band.resize(
-        (band.size[0] * _OCR_SCALE, band.size[1] * _OCR_SCALE), Image.LANCZOS
-    )
+    from .screen import find_progress_band
 
     engine = ocr
     if engine is None:
         from ..ocr_core import RapidOcrEngine
 
         engine = RapidOcrEngine()
+
+    # 题号行位置随平台/窗口变（Windows y201..209，macOS 实测 y214..225），
+    # 先用几何找到的那一行；找不到就读老位置，再不行整条宽带交给检测模式。
+    located = find_progress_band(image)
+    if located is not None:
+        fast_box = (_NUMBER_LEFT, max(0, located[0] - _NUMBER_PAD),
+                    _NUMBER_RIGHT, located[1] + 1 + _NUMBER_PAD)
+        detect_box = fast_box
+    else:
+        fast_box = (_NUMBER_LEFT, _NUMBER_BAND[0], _NUMBER_RIGHT, _NUMBER_BAND[1])
+        detect_box = (_NUMBER_LEFT, _NUMBER_WIDE_BAND[0], _NUMBER_WIDE_RIGHT, _NUMBER_WIDE_BAND[1])
+    band = _scaled(image, fast_box)
+    if band is None:
+        return None
     text = _recognize_band(engine, band)
     if not text:
+        if detect_box != fast_box:
+            band = _scaled(image, detect_box)
         try:
             result = engine._engine_run(band)
         except Exception:  # noqa: BLE001 - 读不出当"不知道"
@@ -62,6 +76,13 @@ def read_question_number(image: Image.Image, ocr=None) -> int | None:
     if not text:
         return None
     return parse_question_number(text)
+
+
+def _scaled(image: Image.Image, box):
+    band = image.crop(box)
+    if band.size[1] < 8:
+        return None
+    return band.resize((band.size[0] * _OCR_SCALE, band.size[1] * _OCR_SCALE), Image.LANCZOS)
 
 
 def _recognize_band(engine, band) -> str:
