@@ -1151,8 +1151,13 @@ def _run_daily(cfg: DailyConfig) -> DailyReport:
     if current is None:
         return report
     wait_seconds = watch.elapsed()
-    for question_no in range(1, cfg.max_questions + 1):
+    question_no = 0
+    while question_no < cfg.max_questions:
+        question_no += 1
         abort.check()
+        # 界面题号可能已经超过程序计数（前面几题人工答了，或程序晚启动）：
+        # 直接按界面题号作答，末题判断、结算都跟着界面走。
+        question_no = _sync_question_no(cfg, current, question, context, question_no)
         progress_no = _expected_progress_no(question, context)
         label = (f"第 {progress_no} 题" if progress_no is not None
                  else f"第 {question_no} 题（题号未读到）")
@@ -1162,7 +1167,7 @@ def _run_daily(cfg: DailyConfig) -> DailyReport:
         # 判据与结算页的读取分支一致（都用 question_no == max_questions）。
         feedback.last_question = question_no == cfg.max_questions
         watch.reset(cfg.recorder)
-        if question_no == 1:
+        if not report.questions:
             watch.mark(f"等第一题开始(启动→题面共{wait_seconds:.1f}s/{wait_polls}轮像素)")
         prop_outcome = None
         try:
@@ -1207,6 +1212,8 @@ def _run_daily(cfg: DailyConfig) -> DailyReport:
         ui_number = result.get("progress_no")
         if ui_number is not None:
             report.progress_numbers.append(ui_number)
+            # 作答前没读到题号、作答时才读到：同样按界面题号对齐（只往前跳）。
+            question_no = _jump_to_ui_number(cfg, question_no, ui_number)
             if ui_number != question_no:
                 # 不一致**只告警不中断** —— 题号读不出或不一致都不该
                 # 让整局失败（答完这局比对齐题号重要得多）。
@@ -1351,6 +1358,33 @@ def _run_daily(cfg: DailyConfig) -> DailyReport:
         watch.report(f"第 {question_no} 题（含等待下一题）")
     # 正常路径走不到这里；走完 12 题在循环里已 return
     return report
+
+
+def _jump_to_ui_number(cfg: DailyConfig, question_no: int, ui_number: int | None) -> int:
+    """界面题号比程序计数大时跳到界面题号；只往前跳，超出本局题数不跳。"""
+    if ui_number is None or not question_no < ui_number <= cfg.max_questions:
+        return question_no
+    message = (f"界面已是第 {ui_number} 题（程序计数第 {question_no} 题）："
+               f"前面的题可能已人工作答，按界面题号继续")
+    safe_log(cfg.recorder, message)
+    emit_status(cfg.recorder, message)
+    if cfg.verbose:
+        print(f"  ↪ {message}")
+    return ui_number
+
+
+def _sync_question_no(cfg: DailyConfig, image, question, context, question_no: int) -> int:
+    """作答前按界面题号对齐程序计数：先用已有的预读，没有再 OCR 一次题号行。"""
+    number = _expected_progress_no(question, context)
+    if number is None and image is not None:
+        reader = getattr(cfg.vision, "read_progress_number", None)
+        if callable(reader) and getattr(cfg.vision, "local_ocr_available", None) is not False:
+            try:
+                number = reader(image)
+            except Exception as exc:  # noqa: BLE001 - 读不出题号就按程序计数走
+                safe_log(cfg.recorder, f"作答前读题号出错（{type(exc).__name__}: {exc}）")
+                number = None
+    return _jump_to_ui_number(cfg, question_no, number)
 
 
 def _read_final(cfg: DailyConfig, *, feedback: AnswerFeedback | None = None) -> str:

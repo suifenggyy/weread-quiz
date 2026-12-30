@@ -36,6 +36,8 @@ VARIANTS = {
 @pytest.mark.parametrize("name, progress, buttons", [
     ("daily_macos_tilted_two_line.png", (213, 225), 2),
     ("daily_poem_three_options.png", (201, 209), 3),
+    # 用户在 Mac 上的截图：卡片上半部的蓝底曾和按钮连成一块，按钮叠找不到。
+    ("daily_macos_screenshot_q2.png", (213, 225), 2),
 ])
 def test_question_layout_follows_the_window(name, progress, buttons, variant):
     transform, offset, factor = VARIANTS[variant]

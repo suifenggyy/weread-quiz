@@ -228,8 +228,8 @@ class DailyOcrReader(RapidOcrEngine):
         result = self._engine_run(card)
         if result is None:
             return None
-        lines = self._to_image_space(result, card_top)
-        options = self._map_options(lines, bands)
+        lines = self._to_image_space(result, card_top, layout._px(image, _CARD_LEFT))
+        options = self._map_options(lines, bands, layout.unit(image))
         stem, has_progress, progress_no = self._split_stem(image, lines, bands)
         if options is None:
             # 结构不合法（某个带漏读，或某个带挤进两行文字）。
@@ -394,8 +394,9 @@ class DailyOcrReader(RapidOcrEngine):
                            band: tuple[int, int]) -> list[np.ndarray]:
         """只在单个按钮内部紧裁白字行，避免单字被整条按钮的宽高比压扁。"""
         top, bottom = band
-        left, right = _TEXT_LEFT, min(image.width, _TEXT_RIGHT)
-        upper, lower = max(0, top + _TEXT_PAD_V), min(image.height, bottom - _TEXT_PAD_V)
+        left, right = layout._px(image, _TEXT_LEFT), min(image.width, layout._px(image, _TEXT_RIGHT))
+        pad = layout._px(image, _TEXT_PAD_V)
+        upper, lower = max(0, top + pad), min(image.height, bottom - pad)
         if upper >= lower or left >= right:
             return []
         array = np.asarray(image.crop((left, upper, right, lower)).convert("RGB"))
@@ -418,17 +419,20 @@ class DailyOcrReader(RapidOcrEngine):
                                max(0, x0 - 4):min(array.shape[1], x1 + 4)].copy())
         return crops
 
-    def _map_options(self, lines, bands: list[tuple[int, int]]):
+    def _map_options(self, lines, bands: list[tuple[int, int]], unit: float = 1.0):
         """按文字中心归位到按钮带，输出从上到下的选项；每带必须恰好一个有效选项。"""
         # 先把每行文字归到"所在的按钮带"。
         per_band: dict[int, list[tuple[int, str, float]]] = {
             index: [] for index in range(len(bands))
         }
+        left = (_BUTTON_LEFT - _X_TOLERANCE) * unit
+        right = (_BUTTON_RIGHT + _X_TOLERANCE) * unit
+        edge = _BAND_EDGE_TOLERANCE * unit
         for center_y, x0, x1, _y0, _y1, text, confidence in lines:
             if not text.strip():
                 continue
             # 横向必须落在按钮内 —— 题干、题号行都在按钮区之外。
-            if x0 < _BUTTON_LEFT - _X_TOLERANCE or x1 > _BUTTON_RIGHT + _X_TOLERANCE:
+            if x0 < left or x1 > right:
                 continue
             # 纵向必须**落在某个按钮带之内**（不是"离得最近的那个"）。
             #
@@ -438,7 +442,7 @@ class DailyOcrReader(RapidOcrEngine):
             # 按"必须落在带内"判断，题干永远进不了选项。
             best = None
             for index, (top, bottom) in enumerate(bands):
-                if top - _BAND_EDGE_TOLERANCE <= center_y <= bottom + _BAND_EDGE_TOLERANCE:
+                if top - edge <= center_y <= bottom + edge:
                     best = index
                     break
             if best is None:
@@ -452,15 +456,15 @@ class DailyOcrReader(RapidOcrEngine):
         options.sort()
         return options
 
-    def _to_image_space(self, result, card_top: int):
+    def _to_image_space(self, result, card_top: int, card_left: int = _CARD_LEFT):
         """把卡片上的 OCR 行坐标换算回原图坐标。"""
         lines = []
         for box, text, confidence in result or []:
             if not text.strip():
                 continue
             center_y = sum(point[1] for point in box) / len(box) / _CARD_SCALE + card_top
-            x0 = min(point[0] for point in box) / _CARD_SCALE + _CARD_LEFT
-            x1 = max(point[0] for point in box) / _CARD_SCALE + _CARD_LEFT
+            x0 = min(point[0] for point in box) / _CARD_SCALE + card_left
+            x1 = max(point[0] for point in box) / _CARD_SCALE + card_left
             y0 = min(point[1] for point in box) / _CARD_SCALE + card_top
             y1 = max(point[1] for point in box) / _CARD_SCALE + card_top
             lines.append((center_y, x0, x1, y0, y1, text.strip(), float(confidence)))

@@ -28,6 +28,9 @@ _BASE_WIDTH = 430.0
 _GRAY_BRIGHT = (40, 105)
 _GRAY_B_MIN = 50
 _GRAY_B_OVER_R = 5
+# 按钮是低饱和的灰蓝（B-R 约 10..30），卡片底是饱和的深蓝（B-R 约 70）。
+# 不设上限时，卡片上半部较亮的蓝底会和按钮连成一整块，按钮就找不到了。
+_GRAY_B_OVER_R_MAX = 45
 
 # 按钮外轮廓尺寸（430 宽下：宽 258..283，高 44..55）。
 _BUTTON_MIN_WIDTH = 200
@@ -113,7 +116,8 @@ def button_masks(rgb: np.ndarray) -> dict[str, np.ndarray]:
     bright = (R + G + B) / 3
     return {
         "gray": ((bright > _GRAY_BRIGHT[0]) & (bright < _GRAY_BRIGHT[1])
-                 & (B > _GRAY_B_MIN) & (B > R + _GRAY_B_OVER_R)),
+                 & (B > _GRAY_B_MIN) & (B > R + _GRAY_B_OVER_R)
+                 & (B <= R + _GRAY_B_OVER_R_MAX)),
         "blue": (B > 150) & (B > R + 30) & (bright > 110) & (bright < 220),
         "red": (R > 130) & (R > G + 30) & (R > B + 30),
     }
