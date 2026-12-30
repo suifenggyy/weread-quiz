@@ -248,3 +248,58 @@ def test_first_question_wait_follows_moved_window(monkeypatch, clock):
     assert cfg.region == moved
     assert regions[0] == Rect(2499, 559, 414, 780)
     assert any("小程序窗口位置变化" in message for message in recorder.messages)
+
+
+def test_first_question_wait_raises_covered_window(monkeypatch, clock):
+    """用户切到别的应用把小程序压住：等首题要把它置前，置前后才能抓到题面。"""
+    from weread_quiz.daily import screen
+
+    question = Image.new("RGB", (430, 810), "blue")
+    covered = Image.new("RGB", (430, 810), "white")
+    state = {"covered": True}
+    monkeypatch.setattr(daily, "grab_screen",
+                        lambda _region: covered if state["covered"] else question)
+    monkeypatch.setattr(daily, "is_blank_frame", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_screen", lambda image: image is question)
+    monkeypatch.setattr(screen, "has_rendered_stem", lambda _image: True)
+    monkeypatch.setattr(daily, "has_answer_reveal", lambda _image: False)
+    monkeypatch.setattr(daily, "is_question_stable", lambda a, b: True)
+
+    def ensure_visible():
+        was_covered = state["covered"]
+        state["covered"] = False
+        return was_covered
+
+    recorder = _Recorder()
+    cfg = daily.DailyConfig(Rect(2135, 703, 414, 780), object(), verbose=False,
+                            recorder=recorder, ensure_visible=ensure_visible)
+
+    found, _ = daily.wait_for_question(cfg, timeout=10.0)
+
+    assert found is question
+    assert any("已重新置前" in message for message in recorder.messages)
+
+
+def test_progress_line_tolerates_taller_macos_window():
+    """macOS 窗口比 Windows 样本高，内容放大约 4%，题号会滑出固定的 y200..210。"""
+    from pathlib import Path
+    from weread_quiz.daily import screen
+
+    image = Image.open(Path(__file__).parent / "fixtures" / "daily_poem_three_options.png")
+    content = image.convert("RGB").crop((0, 0, 422, 780))
+    scaled = content.resize((439, 811)).crop((0, 0, 430, 810))
+
+    assert screen.is_question_screen(scaled)
+
+
+def test_first_question_wait_records_gate_diagnostics(monkeypatch, clock):
+    other = Image.new("RGB", (430, 810), "black")
+    monkeypatch.setattr(daily, "grab_screen", lambda _region: other)
+    recorder = _Recorder()
+    cfg = daily.DailyConfig(Rect(0, 0, 414, 780), object(), verbose=False, recorder=recorder)
+
+    daily.wait_for_question(cfg, timeout=3.0)
+
+    diagnostics = [m for m in recorder.messages if m.startswith("首题等待诊断")]
+    assert diagnostics and "题号带固定=" in diagnostics[0] and "按钮=0" in diagnostics[0]
+    assert "截图=未保存" in diagnostics[0]

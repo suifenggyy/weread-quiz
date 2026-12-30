@@ -299,6 +299,15 @@ class _WindowTracker:
 
         refresh_window(self.host)
 
+    def ensure_visible(self) -> bool:
+        """被别的窗口压住时重新置前；返回是否做了置前。"""
+        from .window.foreground import bring_to_front, is_occluded
+
+        if not is_occluded(self.host):
+            return False
+        bring_to_front(self.host)
+        return True
+
 
 def _cmd_clean(keep_days: int, dry_run: bool) -> int:
     from .clean import clean
@@ -455,6 +464,7 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
             use_props_on_failure=getattr(cfg, "daily_use_props_on_failure", False),
             refresh=tracker.refresh,
             relocate=tracker.relocate,
+            ensure_visible=tracker.ensure_visible,
         )
         if not dry_run:
             # 正式模式才推进 —— dry-run 需要用户已经手动停在答题页。

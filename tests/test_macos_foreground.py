@@ -162,3 +162,31 @@ def test_window_scale_uses_display_containing_window(monkeypatch):
     )
 
     assert dpi.get_scale_for_window(51) == 2.0
+
+
+@pytest.mark.parametrize(("front", "expected"), [
+    # 前面有一个压住左侧的普通窗口（用户切到了别的应用）。
+    ([{"kCGWindowNumber": 7, "kCGWindowLayer": 0, "kCGWindowAlpha": 1.0,
+       "kCGWindowBounds": {"X": 261, "Y": 267, "Width": 2164, "Height": 1290}}], True),
+    # 不相交、透明或非普通层的窗口都不算遮挡。
+    ([{"kCGWindowNumber": 7, "kCGWindowLayer": 0, "kCGWindowAlpha": 1.0,
+       "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 100, "Height": 100}},
+      {"kCGWindowNumber": 8, "kCGWindowLayer": 0, "kCGWindowAlpha": 0.0,
+       "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 3000, "Height": 1600}},
+      {"kCGWindowNumber": 9, "kCGWindowLayer": 20, "kCGWindowAlpha": 1.0,
+       "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 3000, "Height": 1600}}], False),
+])
+def test_is_occluded_checks_windows_in_front_of_target(monkeypatch, front, expected):
+    target_item = {"kCGWindowNumber": 51, "kCGWindowLayer": 0, "kCGWindowAlpha": 1.0,
+                   "kCGWindowBounds": {"X": 2135, "Y": 703, "Width": 414, "Height": 780}}
+    monkeypatch.setattr(foreground_macos.Quartz, "CGWindowListCopyWindowInfo",
+                        lambda *_args: front + [target_item])
+    target = WindowInfo(handle=51, title="微信读书", left=2135, top=703,
+                        width=414, height=780)
+    assert foreground_macos.is_occluded(target) is expected
+
+
+def test_is_occluded_when_target_not_on_screen(monkeypatch):
+    monkeypatch.setattr(foreground_macos.Quartz, "CGWindowListCopyWindowInfo",
+                        lambda *_args: [])
+    assert foreground_macos.is_occluded(WindowInfo(handle=51, title="微信读书")) is True

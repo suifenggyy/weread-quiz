@@ -63,7 +63,11 @@ _LOCAL_FALLBACK_SECONDS = 3.0
 # 等待进入答题界面的总超时
 _WAIT_QUESTION_TIMEOUT = 120.0
 # 等首题时多少秒还没进题面就留一张途中截图
-_WAIT_PROBE_SECONDS = 10.0
+# 首题等待留证：前 20s 每秒一张截图+门控明细，之后每 5s 一次，最多 40 张。
+_DIAG_DENSE_SECONDS = 20.0
+_DIAG_DENSE_INTERVAL = 1.0
+_DIAG_SPARSE_INTERVAL = 5.0
+_DIAG_MAX_SHOTS = 40
 # 等首题时每隔几轮重新定位一次小程序窗口
 _RELOCATE_EVERY_POLLS = 4
 
@@ -134,6 +138,8 @@ class DailyConfig:
     refresh: object | None = None
     # 重新定位小程序窗口，返回当前区域（Rect）或 None（保持原区域）。
     relocate: object | None = None
+    # 小程序窗口被别的窗口压住时重新置前，返回是否做了置前。
+    ensure_visible: object | None = None
     use_props_on_failure: bool = False
     # 道具使用记录。**点击之前就记账** —— 点击抛异常时也要留下痕迹。
     prop_uses: list = field(default_factory=list)
@@ -167,6 +173,34 @@ def _follow_window(cfg: DailyConfig) -> bool:
     return True
 
 
+def _wait_diagnostics(cfg: DailyConfig, image, elapsed: float, polls: int,
+                      screen_ok: bool, stem_ok: bool, reveal: bool, shot) -> str:
+    from .screen import gate_diagnostics
+
+    try:
+        detail = gate_diagnostics(image)
+    except Exception as exc:  # noqa: BLE001 - 诊断失败不影响等待
+        detail = f"门控明细失败：{type(exc).__name__}: {exc}"
+    name = getattr(shot, "name", None) or (str(shot).rsplit("/", 1)[-1] if shot else "未保存")
+    return (f"首题等待诊断 +{elapsed:.1f}s 第{polls}轮 区域{_region_text(cfg.region)} "
+            f"题面={screen_ok} 题干={stem_ok} 揭示={reveal} 空白={is_blank_frame(image)} "
+            f"截图={name}｜{detail}")
+
+
+def _keep_window_visible(cfg: DailyConfig) -> bool:
+    """别的应用压住小程序时抓到的是别的窗口，点击也会落空，先把它置前。"""
+    if cfg.ensure_visible is None:
+        return False
+    try:
+        raised = bool(cfg.ensure_visible())
+    except Exception as exc:  # noqa: BLE001 - 检查失败不影响答题
+        safe_log(cfg.recorder, f"检查小程序窗口遮挡失败：{exc}")
+        return False
+    if raised:
+        safe_log(cfg.recorder, "小程序窗口被其他窗口遮挡，已重新置前")
+    return raised
+
+
 def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
                       capture_context: DailyCaptureContext | None = None):
     """本地确认首题，返回 (原图, 可选答案)；模型答题交给逐题阶段。"""
@@ -184,7 +218,10 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
     previous = None
     rejected_since = None
     fallback_used = False
-    probe_saved = False
+    diag_at = None
+    diag_shots = 0
+    safe_log(cfg.recorder, f"首题等待开始：抓屏区域 {_region_text(cfg.region)}，"
+                           f"超时 {timeout:.0f}s；前 {_DIAG_DENSE_SECONDS:.0f}s 每秒留证")
     # 连续读到空白帧的轮数（窗口还没把内容画出来）。
     blank_rounds = 0
     last_image = None
@@ -213,19 +250,29 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
                 cfg.refresh()
         else:
             blank_rounds = 0
-        ready = (is_question_screen(image) and has_rendered_stem(image)
-                 and not has_answer_reveal(image))
+        screen_ok = is_question_screen(image)
+        stem_ok = has_rendered_stem(image)
+        reveal = has_answer_reveal(image)
+        ready = screen_ok and stem_ok and not reveal
         totals.add("抓屏+门控", time.monotonic() - captured_at, unit="轮")
+        elapsed = time.monotonic() - started
+        interval = _DIAG_DENSE_INTERVAL if elapsed < _DIAG_DENSE_SECONDS else _DIAG_SPARSE_INTERVAL
+        if diag_shots < _DIAG_MAX_SHOTS and (diag_at is None or elapsed - diag_at >= interval):
+            diag_at = elapsed
+            diag_shots += 1
+            shot = _safe_shot(cfg, "first_wait", image)
+            safe_log(cfg.recorder, _wait_diagnostics(
+                cfg, image, elapsed, context.polls, screen_ok, stem_ok, reveal, shot))
         if not ready:
             previous = None
             rejected_since = None
-            if not probe_saved and time.monotonic() - started >= _WAIT_PROBE_SECONDS:
-                # 超时截图只是最后一帧；留一张等待途中的画面供排查。
-                probe_saved = True
-                _safe_shot(cfg, "first_question_waiting", image)
             if context.polls % _RELOCATE_EVERY_POLLS == 0:
                 _follow_window(cfg)
-        elif previous is not None and is_question_stable(previous, image):
+                _keep_window_visible(cfg)
+        elif previous is not None and not is_question_stable(previous, image):
+            safe_log(cfg.recorder, f"等待：第 {context.polls} 轮像题面但与上一帧不稳定，继续等")
+            previous = image
+        elif previous is not None:
             context.captured_at = captured_at
             if not local_available:
                 context.confirmed_at = time.monotonic()
@@ -915,6 +962,9 @@ def wait_for_next_question(cfg: DailyConfig, current_image: Image.Image,
         time.sleep(_POLL_INTERVAL)
         captured_at = time.monotonic()
         candidate = grab_screen(cfg.region)
+        if (polls + 1) % _RELOCATE_EVERY_POLLS == 0 and _keep_window_visible(cfg):
+            # 置前前的这一帧抓的是别的窗口，不能拿去判断或观察颜色。
+            continue
         blank = is_blank_frame(candidate)
         if blank:
             # 空白帧：窗口还没把内容画出来 —— 记着连续几次好去叫醒窗口。

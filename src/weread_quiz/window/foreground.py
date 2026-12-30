@@ -176,6 +176,15 @@ def refresh_window(hwnd: int | WindowInfo) -> None:
     time.sleep(0.15)
 
 
+def is_occluded(target: WindowInfo) -> bool:
+    """小程序窗口是否被别的窗口压住。Windows 上已置顶，不会被压住。"""
+    if sys.platform != "darwin":
+        return False
+    from .foreground_macos import is_occluded as is_occluded_macos
+
+    return is_occluded_macos(target)
+
+
 def console_hwnd() -> int:
     """本进程的控制台窗口句柄（没有控制台时是 0）。"""
     if sys.platform == "darwin":

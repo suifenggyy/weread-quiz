@@ -121,16 +121,73 @@ def has_answer_reveal(image: Image.Image) -> bool:
 _PROGRESS_BAND = (200, 211)
 _PROGRESS_WHITE = 180
 _PROGRESS_MIN_PIXELS = 100
+# Windows 样本题号恰好占满 y200..210；macOS 窗口更高、内容整体放大约 2%~4%，
+# 题号会下移几个像素。题号带允许上下滑动，但下沿不碰到 y231 起的题干。
+_PROGRESS_SLIDE = (-8, 14)
+
+
+def _progress_counts(image: Image.Image) -> list[tuple[int, int]]:
+    """每个候选题号带的 (起始行, 亮像素数)。"""
+    arr = np.asarray(image.convert("L"))
+    top, bottom = _PROGRESS_BAND
+    height = bottom - top
+    rows = (arr[:, _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
+    counts = []
+    for start in range(top + _PROGRESS_SLIDE[0], top + _PROGRESS_SLIDE[1] + 1):
+        if start < 0 or start + height > rows.shape[0]:
+            continue
+        counts.append((start, int(rows[start:start + height].sum())))
+    return counts
 
 
 def has_progress_line(image: Image.Image) -> bool:
     """按题号带亮色像素判断是否有题号内容；这是几何预筛，不是 OCR 语义确认。"""
-    arr = np.asarray(image.convert("L"))
-    top, bottom = _PROGRESS_BAND
-    band = arr[top : min(bottom, arr.shape[0]), _BUTTON_LEFT:_BUTTON_RIGHT]
-    if band.size == 0:
-        return False
-    return int((band >= _PROGRESS_WHITE).sum()) >= _PROGRESS_MIN_PIXELS
+    return any(count >= _PROGRESS_MIN_PIXELS for _, count in _progress_counts(image))
+
+
+def _row_runs(rows: np.ndarray, offset: int, minimum: int) -> list[str]:
+    runs, start = [], None
+    for index, value in enumerate(list(rows) + [0]):
+        if value >= minimum and start is None:
+            start = index
+        elif value < minimum and start is not None:
+            runs.append(f"{start + offset}-{index - 1 + offset}")
+            start = None
+    return runs
+
+
+def gate_diagnostics(image: Image.Image) -> str:
+    """把首题门控用到的几何量写成一行日志，事后只看记录也能判断哪一关没过。"""
+    import cv2
+
+    rgb = np.asarray(image.convert("RGB"))
+    gray = np.asarray(image.convert("L"))
+    width, height = image.size
+    fixed = int((gray[_PROGRESS_BAND[0]:_PROGRESS_BAND[1], _BUTTON_LEFT:_BUTTON_RIGHT]
+                 >= _PROGRESS_WHITE).sum())
+    counts = _progress_counts(image)
+    best = max(counts, key=lambda item: item[1]) if counts else (None, 0)
+    white_rows = (gray[150:min(320, height), _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
+    text_runs = _row_runs(white_rows, 150, 10)
+    region = rgb[:, _BUTTON_LEFT:_BUTTON_RIGHT].astype(np.int16)
+    R, G, B = region[:, :, 0], region[:, :, 1], region[:, :, 2]
+    bright = (R + G + B) / 3
+    fill = (bright > 40) & (bright < 105) & (B > 50) & (B > R + 5)
+    contours, _ = cv2.findContours(fill.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    boxes = sorted(cv2.boundingRect(c) for c in contours)
+    boxes = [f"{x + _BUTTON_LEFT},{y},{w}x{h}" for x, y, w, h in boxes if w >= 100 and h >= 15]
+    # 选项区中线的颜色采样：按钮配色若因色彩空间偏移不满足 B>R+5，在这里能看出来。
+    samples = [f"{y}:{tuple(int(v) for v in rgb[y, width // 2 - 60])}"
+               for y in range(_OPTION_TOP, min(_OPTION_BOTTOM, height), 35)]
+    try:
+        buttons = str(len(find_option_buttons(image)))
+    except WqError as exc:
+        buttons = f"0({str(exc)[:16]})"
+    return (f"尺寸{width}×{height} 题号带固定={fixed} 最佳=y{best[0]}:{best[1]} "
+            f"亮行={','.join(text_runs) or '无'} 题干像素={stem_text_pixels(image)} "
+            f"按钮={buttons} 揭示={has_answer_reveal(image)} "
+            f"蓝灰块={';'.join(boxes[:8]) or '无'} 采样={' '.join(samples)}")
 
 
 # 点击前复核时，按钮内文字掩码允许的差异像素数。
