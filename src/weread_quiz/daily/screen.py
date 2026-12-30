@@ -7,33 +7,34 @@ from PIL import Image
 from .buttons import (
     _BUTTON_LEFT,
     _BUTTON_RIGHT,
-    _OPTION_BOTTOM,
-    _OPTION_TOP,
     find_option_buttons,
 )
+from . import layout
+from .layout import find_progress_band
 from ..errors import WqError
 
-# 题干所在的纵向区间。Daily 的题干在 y200..300，区别于 PK 的 y250..345。
-_STEM_BAND = (200, 300)
+# 题干区、题号行、选项区的位置都由 layout 按结构找（窗口会缩放/拉高，不写死 y）。
 
 # 二值化阈值：只把足够亮的像素算作"文字"
 _STEM_WHITE = 180
 
 _STEM_CHANGE_THRESHOLD = 500
 
-_BUTTON_HEIGHT = 45
-
-
-_STEM_TEXT_BAND = (225, 290)
-
 _STEM_TEXT_MIN_PIXELS = 100
 
 
+def _columns(image: Image.Image) -> slice:
+    return slice(layout._px(image, _BUTTON_LEFT), layout._px(image, _BUTTON_RIGHT))
+
+
 def stem_text_pixels(image: Image.Image) -> int:
-    """题干正文区（不含题号行）的白色像素数。"""
+    """题干正文区（题号行之下、首个按钮之上）的白色像素数。
+
+    找不到题号行（被提示条盖住、还没画出来）时，退回题号行到按钮之间的兜底区。
+    """
+    area = layout.stem_area(image) or layout.stem_compare_area(image)
     arr = np.asarray(image.convert("L"))
-    top, bottom = _STEM_TEXT_BAND
-    band = arr[top : min(bottom, arr.shape[0]), _BUTTON_LEFT:_BUTTON_RIGHT]
+    band = arr[area[0]:area[1], _columns(image)]
     if band.size == 0:
         return 0
     return int((band >= _STEM_WHITE).sum())
@@ -41,19 +42,23 @@ def stem_text_pixels(image: Image.Image) -> int:
 
 def has_rendered_stem(image: Image.Image) -> bool:
     """检查题干正文区是否有足够文字像素，排除空白但帧差稳定的半渲染画面。"""
-    return stem_text_pixels(image) >= _STEM_TEXT_MIN_PIXELS
+    unit = layout.unit(image)
+    return stem_text_pixels(image) >= _STEM_TEXT_MIN_PIXELS * unit * unit
 
 
-def stem_mask(image: Image.Image) -> np.ndarray:
+def stem_mask(image: Image.Image, area: tuple[int, int] | None = None) -> np.ndarray:
+    """题号行到首个按钮之间的亮字掩码；area 给定时按它裁（两帧比较要用同一块）。"""
+    top, bottom = layout.stem_compare_area(image) if area is None else area
     arr = np.asarray(image.convert("L"))
-    top, bottom = _STEM_BAND
-    band = arr[top : min(bottom, arr.shape[0]), _BUTTON_LEFT:_BUTTON_RIGHT]
+    band = arr[top : min(bottom, arr.shape[0]), _columns(image)]
     return band >= _STEM_WHITE
 
 
 def stem_change_count(before: Image.Image, after: Image.Image) -> int:
-    mask_a = stem_mask(before)
-    mask_b = stem_mask(after)
+    # 两帧用同一块区域比：以前一帧的版面为准（换题后题干行数变了也照样比得出差异）。
+    area = layout.stem_compare_area(before)
+    mask_a = stem_mask(before, area)
+    mask_b = stem_mask(after, area)
     if mask_a.shape != mask_b.shape:
         return max(mask_a.size, mask_b.size)
     return int(np.count_nonzero(mask_a != mask_b))
@@ -103,11 +108,10 @@ _HIGHLIGHT_MIN_ROWS = 30       # 至少这么多行
 def has_answer_reveal(image: Image.Image) -> bool:
     """检查选项区的大面积青色或红色高亮；揭示态不能作为下一题返回。"""
     arr = np.asarray(image.convert("RGB"))
-    height = arr.shape[0]
-    top, bottom = _OPTION_TOP, min(_OPTION_BOTTOM, height)
+    top, bottom = layout.option_area(image)
     if bottom <= top:
         return False
-    region = arr[top:bottom, _BUTTON_LEFT:_BUTTON_RIGHT]
+    region = arr[top:bottom, _columns(image)]
     R = region[:, :, 0].astype(int)
     G = region[:, :, 1].astype(int)
     B = region[:, :, 2].astype(int)
@@ -115,54 +119,8 @@ def has_answer_reveal(image: Image.Image) -> bool:
     blue = (B > _HIGHLIGHT_BLUE_MIN) & (B > R + _HIGHLIGHT_BLUE_OVER_R) & (bright > 110) & (bright < 220)
     red = (R > _HIGHLIGHT_RED_MIN) & (R > G + _HIGHLIGHT_RED_OVER_GB) & (R > B + _HIGHLIGHT_RED_OVER_GB)
     highlighted = blue | red
-    return bool((highlighted.sum(axis=1) > _HIGHLIGHT_ROW_PIXELS).sum() >= _HIGHLIGHT_MIN_ROWS)
-
-
-_PROGRESS_WHITE = 180
-_PROGRESS_MIN_PIXELS = 100
-# 题号行字小且短（实测 300..384 像素）；大字标题/题干一行都在 1200 以上。
-_PROGRESS_MAX_PIXELS = 1000
-# 题号行（"第2题 · 共12题"）位置不固定：Windows 在 y201..209，macOS 窗口更高、
-# 卡片还会倾斜，实测在 y214..225。像 PK 一样动态找：倒计时和等级徽标之下，
-# 第一条"矮的亮字行"就是题号。题干字更大（行高 ≥19），复活页标题在 y274 之后。
-_PROGRESS_SEARCH = (188, 245)
-_PROGRESS_ROW_MIN = 8
-_PROGRESS_HEIGHT = (5, 16)
-
-
-def _white_row_counts(image: Image.Image) -> np.ndarray:
-    arr = np.asarray(image.convert("L"))
-    return (arr[:, _BUTTON_LEFT:_BUTTON_RIGHT] >= _PROGRESS_WHITE).sum(axis=1)
-
-
-def _text_runs(rows: np.ndarray, top: int, bottom: int,
-               minimum: int = _PROGRESS_ROW_MIN) -> list[tuple[int, int]]:
-    """[top, bottom) 内连续亮行的区间（含两端），相隔 ≤2 行的空隙视为同一行字。"""
-    runs: list[tuple[int, int]] = []
-    for y in range(max(0, top), min(bottom, rows.shape[0])):
-        if rows[y] < minimum:
-            continue
-        if runs and y - runs[-1][1] <= 3:
-            runs[-1] = (runs[-1][0], y)
-        else:
-            runs.append((y, y))
-    return runs
-
-
-def find_progress_band(image: Image.Image) -> tuple[int, int] | None:
-    """题号行的纵向区间（含两端）；找不到返回 None。只看几何，不做 OCR 语义确认。"""
-    rows = _white_row_counts(image)
-    low, high = _PROGRESS_HEIGHT
-    # 等级徽标"LV.5"也是矮亮字（macOS 实测 95 像素，贴着阈值），取最亮的一条。
-    best, best_pixels = None, _PROGRESS_MIN_PIXELS - 1
-    for top, bottom in _text_runs(rows, _PROGRESS_SEARCH[0], _PROGRESS_SEARCH[1] + high):
-        if top >= _PROGRESS_SEARCH[1]:
-            break
-        pixels = int(rows[top:bottom + 1].sum())
-        if (low <= bottom - top + 1 <= high and pixels <= _PROGRESS_MAX_PIXELS
-                and pixels > best_pixels):
-            best, best_pixels = (top, bottom), pixels
-    return best
+    rows = (highlighted.sum(axis=1) > layout._px(image, _HIGHLIGHT_ROW_PIXELS)).sum()
+    return bool(rows >= layout._px(image, _HIGHLIGHT_MIN_ROWS))
 
 
 def has_progress_line(image: Image.Image) -> bool:
@@ -170,44 +128,35 @@ def has_progress_line(image: Image.Image) -> bool:
     return find_progress_band(image) is not None
 
 
-def _row_runs(rows: np.ndarray, offset: int, minimum: int) -> list[str]:
-    runs, start = [], None
-    for index, value in enumerate(list(rows) + [0]):
-        if value >= minimum and start is None:
-            start = index
-        elif value < minimum and start is not None:
-            runs.append(f"{start + offset}-{index - 1 + offset}")
-            start = None
-    return runs
-
-
 def gate_diagnostics(image: Image.Image) -> str:
     """把首题门控用到的几何量写成一行日志，事后只看记录也能判断哪一关没过。"""
     import cv2
 
     rgb = np.asarray(image.convert("RGB"))
-    gray = np.asarray(image.convert("L"))
     width, height = image.size
-    rows = _white_row_counts(image)
-    progress = find_progress_band(image)
+    stack = layout.find_button_stack(image)
+    progress = find_progress_band(image, stack)
+    rows = layout.text_row_counts(image)
     text_runs = [f"{a}-{b}:{int(rows[a:b + 1].sum())}"
-                 for a, b in _text_runs(rows, 150, min(320, height), 10)]
-    region = rgb[:, _BUTTON_LEFT:_BUTTON_RIGHT].astype(np.int16)
+                 for a, b in layout.text_runs(rows, int(height * 0.15), int(height * 0.45), 10)]
+    region = rgb.astype(np.int16)
     R, G, B = region[:, :, 0], region[:, :, 1], region[:, :, 2]
     bright = (R + G + B) / 3
     fill = (bright > 40) & (bright < 105) & (B > 50) & (B > R + 5)
     contours, _ = cv2.findContours(fill.astype(np.uint8), cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
     boxes = sorted(cv2.boundingRect(c) for c in contours)
-    boxes = [f"{x + _BUTTON_LEFT},{y},{w}x{h}" for x, y, w, h in boxes if w >= 100 and h >= 15]
+    boxes = [f"{x},{y},{w}x{h}" for x, y, w, h in boxes if w >= 100 and h >= 15]
+    area = layout.option_area(image, stack)
     # 选项区中线的颜色采样：按钮配色若因色彩空间偏移不满足 B>R+5，在这里能看出来。
     samples = [f"{y}:{tuple(int(v) for v in rgb[y, width // 2 - 60])}"
-               for y in range(_OPTION_TOP, min(_OPTION_BOTTOM, height), 35)]
+               for y in range(area[0], area[1], 35)]
+    stack_text = ";".join(f"{b.kind}{b.left},{b.top},{b.width}x{b.height}" for b in stack)
     try:
         buttons = str(len(find_option_buttons(image)))
     except WqError as exc:
         buttons = f"0({str(exc)[:16]})"
-    return (f"尺寸{width}×{height} 题号行={progress or '无'} "
+    return (f"尺寸{width}×{height} 题号行={progress or '无'} 按钮叠={stack_text or '无'} "
             f"亮行(起-止:像素)={','.join(text_runs) or '无'} 题干像素={stem_text_pixels(image)} "
             f"按钮={buttons} 揭示={has_answer_reveal(image)} "
             f"蓝灰块={';'.join(boxes[:8]) or '无'} 采样={' '.join(samples)}")

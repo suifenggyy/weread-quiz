@@ -8,13 +8,15 @@ from PIL import Image
 
 from .vision import DAILY_TOTAL_QUESTIONS
 
-_NUMBER_BAND = (196, 216)
+# 以下横向尺寸按 430 宽基准，用时乘 width/430；纵向找不到题号行时才用高度比例兜底。
 _NUMBER_LEFT = 0
 _NUMBER_RIGHT = 300
 # 题号行上下留白；macOS 卡片倾斜时同一行字左右高差约 3 像素。
 _NUMBER_PAD = 5
-# 几何上找不到题号行时整条扫：覆盖等级徽标之下到题干第二行，只能走检测模式。
-_NUMBER_WIDE_BAND = (185, 300)
+# 找不到题号行时的老位置（Windows 788 高时 y196..216），按窗口高度比例换算。
+_NUMBER_BAND = (0.249, 0.274)
+# 再读不出就整条扫：等级徽标之下到题干第二行（788 高时 y185..300），只能走检测模式。
+_NUMBER_WIDE_BAND = (0.235, 0.381)
 _NUMBER_WIDE_RIGHT = 400
 
 # OCR 前的放大倍数。题号字很小，放大后才稳。
@@ -43,7 +45,7 @@ def read_question_number(image: Image.Image, ocr=None) -> int | None:
 
     识别模式读不出整条时退回检测模式（那条对噪声更稳）。
     """
-    from .screen import find_progress_band
+    from .layout import _px, find_progress_band
 
     engine = ocr
     if engine is None:
@@ -54,13 +56,15 @@ def read_question_number(image: Image.Image, ocr=None) -> int | None:
     # 题号行位置随平台/窗口变（Windows y201..209，macOS 实测 y214..225），
     # 先用几何找到的那一行；找不到就读老位置，再不行整条宽带交给检测模式。
     located = find_progress_band(image)
+    left, right, pad = _px(image, _NUMBER_LEFT), _px(image, _NUMBER_RIGHT), _px(image, _NUMBER_PAD)
+    height = image.height
     if located is not None:
-        fast_box = (_NUMBER_LEFT, max(0, located[0] - _NUMBER_PAD),
-                    _NUMBER_RIGHT, located[1] + 1 + _NUMBER_PAD)
+        fast_box = (left, max(0, located[0] - pad), right, located[1] + 1 + pad)
         detect_box = fast_box
     else:
-        fast_box = (_NUMBER_LEFT, _NUMBER_BAND[0], _NUMBER_RIGHT, _NUMBER_BAND[1])
-        detect_box = (_NUMBER_LEFT, _NUMBER_WIDE_BAND[0], _NUMBER_WIDE_RIGHT, _NUMBER_WIDE_BAND[1])
+        fast_box = (left, int(height * _NUMBER_BAND[0]), right, int(height * _NUMBER_BAND[1]))
+        detect_box = (left, int(height * _NUMBER_WIDE_BAND[0]),
+                      _px(image, _NUMBER_WIDE_RIGHT), int(height * _NUMBER_WIDE_BAND[1]))
     band = _scaled(image, fast_box)
     if band is None:
         return None

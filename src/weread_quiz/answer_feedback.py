@@ -38,10 +38,21 @@ _SHIFT_TARGET = 25
 _WINDOW_KEEP = 12
 
 
+def _daily_stem_box(image: Image.Image, default: tuple[int, int, int, int]):
+    """每日一答的题干区按版面结构找（窗口拉高后题干会下移），找不到才用老位置。"""
+    from .daily import layout
+
+    area = layout.stem_area(image)
+    if area is None or area[1] <= area[0]:
+        return default
+    return (layout._px(image, 40), area[0], layout._px(image, 390), area[1])
+
+
 class AnswerFeedback:
     """每次实际点击一个实例；确认或换题后停止取色，不主动抓屏。"""
 
     def __init__(self, mode: str) -> None:
+        self._mode = mode
         self._stem_box = (40, 296, 390, 345) if mode == "pk" else (40, 225, 390, 290)
         self.status = "unknown"
         self.started = False
@@ -66,6 +77,8 @@ class AnswerFeedback:
         if not all(hasattr(box, name) for name in ("left", "top", "width", "height")):
             return
         self._size = before.size
+        if self._mode == "daily":
+            self._stem_box = _daily_stem_box(before, self._stem_box)
         self._stem = self._stem_mask(before)
         # 均匀稀疏采样按钮内部，绕过边框、圆角和中心文字/鼠标。
         self._points = [

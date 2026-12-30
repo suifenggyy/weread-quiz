@@ -14,7 +14,7 @@ from PIL import Image
 
 from ..advance import read_text_lines
 from ..blank import TextSpan, compose_stem, find_blank_lines
-from .buttons import _OPTION_BOTTOM, _OPTION_TOP, find_blue_gray_bands
+from . import layout
 from .number import parse_question_number
 from .screen import has_answer_reveal
 from ..ocr_core import OcrDecision, OcrRead, RapidOcrEngine
@@ -29,32 +29,18 @@ from ..ocr_core import OcrDecision, OcrRead, RapidOcrEngine
 # 分布再校准 —— 调高更保守（更多回退），调低更激进。
 DEFAULT_MIN_CONFIDENCE = 0.85
 
-# 答题卡片的裁剪范围。裁的是"题号行 + 题干 + 选项按钮"这一整块。
-#
-# 上界 185：倒计时圆（"12"，y122）和等级（"LV.2"，y176）在上面。
-# 下界跟选项搜索区间一致；"这题有问题！"会被裁进来，但它不在任何按钮带内，
-# 也在首个按钮之下，既不会当选项也不会并进题干。
-# 横向 30..400 与按钮的横向范围一致 —— 卡片边框之外没有文字。
-_CARD_TOP = 185
-_CARD_BOTTOM = _OPTION_BOTTOM
+# 答题卡片的裁剪范围：纵向由 layout.card_area 按结构找（题号行上方一点到按钮叠下方
+# 半个按钮），横向 30..400 与按钮的横向范围一致 —— 卡片边框之外没有文字。
+# "这题有问题！"可能被裁进来，但它不在任何按钮带内，也在首个按钮之下，
+# 既不会当选项也不会并进题干。
 _CARD_LEFT = 30
 _CARD_RIGHT = 400
 
 _CARD_SCALE = 2.0
 
-# 按钮的纵向区间。用于把 OCR 行归位到按钮。
-#
-# 数值来自 `daily_buttons._OPTION_TOP / _OPTION_BOTTOM`（点击路径的
-# 权威来源）—— 这里直接引用，不再各写一份，改版时不会两处漂移。
-_BUTTON_TOP = _OPTION_TOP
-_BUTTON_BOTTOM = _OPTION_BOTTOM
+# 按钮的横向区间。用于把 OCR 行归位到按钮。
 _BUTTON_LEFT = 30
 _BUTTON_RIGHT = 400
-
-# 终态判定里"选项区"的范围。复活页标题在 y283 左右，不能被宽松的选项搜索区间
-# 当成选项文字排除掉，所以沿用原来的窄区间。
-_TERMINAL_OPTION_TOP = 295
-_TERMINAL_OPTION_BOTTOM = 540
 
 _TEXT_PAD_V = 6
 _TEXT_LEFT = 38
@@ -168,7 +154,7 @@ def _is_point_sequence(box) -> bool:
     return True
 
 
-def _is_option_band_line(box) -> bool:
+def _is_option_band_line(box, area: tuple[int, int] | None) -> bool:
     """检查文字行是否位于选项区；选项文字不能作为终态证据，缺失有效几何时保守排除。"""
     try:
         points = tuple(box)
@@ -179,7 +165,9 @@ def _is_option_band_line(box) -> bool:
         return False
     if not math.isfinite(center_y):
         return False
-    return _TERMINAL_OPTION_TOP <= center_y <= _TERMINAL_OPTION_BOTTOM
+    if area is None:
+        return False
+    return area[0] <= center_y <= area[1]
 
 
 def _terminal_lines(raw) -> list[tuple[str, float, tuple]]:
@@ -210,9 +198,7 @@ def _terminal_lines(raw) -> list[tuple[str, float, tuple]]:
 
 def find_option_bands(image: Image.Image) -> list[tuple[int, int]]:
     """找出选项按钮的纵向区间，返回 [(top, bottom), ...]。"""
-    arr = np.asarray(image.convert("RGB"))
-    height = arr.shape[0]
-    return find_blue_gray_bands(arr, _BUTTON_TOP, min(_BUTTON_BOTTOM, height))
+    return layout.option_bands(image)
 
 
 def has_highlighted_button(image: Image.Image) -> bool:
@@ -238,10 +224,11 @@ class DailyOcrReader(RapidOcrEngine):
         bands = find_option_bands(image)
         if not bands:
             return None
-        result = self._engine_run(self._card(image))
+        card, card_top = self._card(image)
+        result = self._engine_run(card)
         if result is None:
             return None
-        lines = self._to_image_space(result)
+        lines = self._to_image_space(result, card_top)
         options = self._map_options(lines, bands)
         stem, has_progress, progress_no = self._split_stem(image, lines, bands)
         if options is None:
@@ -277,6 +264,9 @@ class DailyOcrReader(RapidOcrEngine):
         if raw is None:
             return None
         lines = _terminal_lines(raw)
+        # 只有画面上真有按钮叠时才排除选项区文字；复活页标题不在按钮叠里。
+        stack = layout.find_button_stack(image)
+        options_area = layout.option_area(image, stack) if stack else None
 
         kinds: dict[str, str] = {}
         for text, confidence, box in lines:
@@ -293,7 +283,7 @@ class DailyOcrReader(RapidOcrEngine):
             if kind is None:
                 continue
             # 命中了白名单，但位置在选项带里 → 这是选项文字，不是标题。
-            if _is_option_band_line(box):
+            if _is_option_band_line(box, options_area):
                 continue
             kinds.setdefault(kind, text)
 
@@ -390,14 +380,15 @@ class DailyOcrReader(RapidOcrEngine):
 
     # ------------------------------------------------------------ 内部实现
 
-    def _card(self, image: Image.Image) -> Image.Image:
-        """裁出答题卡片并放大 2 倍。"""
-        crop = image.crop((_CARD_LEFT, _CARD_TOP, _CARD_RIGHT, _CARD_BOTTOM))
+    def _card(self, image: Image.Image) -> tuple[Image.Image, int]:
+        """裁出答题卡片并放大 2 倍，同时返回裁剪上沿（换算回原图坐标用）。"""
+        top, bottom = layout.card_area(image)
+        left, right = layout._px(image, _CARD_LEFT), layout._px(image, _CARD_RIGHT)
+        crop = image.crop((left, top, right, bottom))
         return crop.resize(
-            (int((_CARD_RIGHT - _CARD_LEFT) * _CARD_SCALE),
-             int((_CARD_BOTTOM - _CARD_TOP) * _CARD_SCALE)),
+            (int((right - left) * _CARD_SCALE), int((bottom - top) * _CARD_SCALE)),
             Image.LANCZOS,
-        )
+        ), top
 
     def _button_text_crops(self, image: Image.Image,
                            band: tuple[int, int]) -> list[np.ndarray]:
@@ -461,23 +452,27 @@ class DailyOcrReader(RapidOcrEngine):
         options.sort()
         return options
 
-    def _to_image_space(self, result):
+    def _to_image_space(self, result, card_top: int):
         """把卡片上的 OCR 行坐标换算回原图坐标。"""
         lines = []
         for box, text, confidence in result or []:
             if not text.strip():
                 continue
-            center_y = sum(point[1] for point in box) / len(box) / _CARD_SCALE + _CARD_TOP
+            center_y = sum(point[1] for point in box) / len(box) / _CARD_SCALE + card_top
             x0 = min(point[0] for point in box) / _CARD_SCALE + _CARD_LEFT
             x1 = max(point[0] for point in box) / _CARD_SCALE + _CARD_LEFT
-            y0 = min(point[1] for point in box) / _CARD_SCALE + _CARD_TOP
-            y1 = max(point[1] for point in box) / _CARD_SCALE + _CARD_TOP
+            y0 = min(point[1] for point in box) / _CARD_SCALE + card_top
+            y1 = max(point[1] for point in box) / _CARD_SCALE + card_top
             lines.append((center_y, x0, x1, y0, y1, text.strip(), float(confidence)))
         return lines
 
     def _split_stem(self, image: Image.Image, lines, bands=None):
         """从卡片 OCR 结果里分出题干、题号行；题干以首个按钮上沿为界。"""
-        stem_bottom = bands[0][0] if bands else _BUTTON_TOP
+        if bands:
+            stem_bottom = bands[0][0]
+        else:
+            stack = layout.find_button_stack(image)
+            stem_bottom = stack[0].top if stack else layout.option_area(image, stack)[0]
         parts: list[TextSpan] = []
         spans: list[TextSpan] = []
         has_progress = False
@@ -498,7 +493,7 @@ class DailyOcrReader(RapidOcrEngine):
         # 题干按画面上的阅读顺序拼，填空横线补在对应位置。
         stem = compose_stem(
             parts,
-            find_blank_lines(image, (_CARD_TOP, stem_bottom), spans),
+            find_blank_lines(image, (layout.card_area(image)[0], stem_bottom), spans),
         )
         return stem, has_progress, progress_no
 

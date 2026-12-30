@@ -8,11 +8,8 @@ from ..button_contours import find_contour_bands
 from ..errors import WqError
 from ..models import Rect
 
-# 选项搜索区间。按钮位置随题干行数和卡片倾斜浮动：Windows 单行题干首个按钮
-# 在 y306，macOS 两行题干且卡片倾斜时在 y344，四个选项可延到 y600 附近。
-# 下沿 610 之下是道具卡（跳题卡/换题卡），不能进来。
-_OPTION_TOP = 260
-_OPTION_BOTTOM = 610
+# 选项按钮的位置不写死：由 layout.find_button_stack 按"等宽、对齐、紧挨的一叠色块"
+# 找出来（窗口拉高/缩放、题干行数、卡片倾斜都会让它上下移动）。
 
 # 横向搜索范围：覆盖整张图可点区域。
 _BUTTON_LEFT = 30
@@ -61,9 +58,10 @@ def find_blue_gray_bands(arr: np.ndarray, top: int, bottom: int) -> list[tuple[i
 
 def find_option_buttons(image: Image.Image) -> list[Rect]:
     """定位选项按钮，返回按从上到下排序的矩形。"""
-    arr = np.asarray(image.convert("RGB"))
-    height = arr.shape[0]
-    bands = find_blue_gray_bands(arr, _OPTION_TOP, min(_OPTION_BOTTOM, height))
+    from .layout import _px, option_bands
+
+    height = image.height
+    bands = option_bands(image)
     if not bands:
         raise WqError(
             "没检测到每日一答选项按钮。可能不在答题界面、"
@@ -78,36 +76,30 @@ def find_option_buttons(image: Image.Image) -> list[Rect]:
             f"检测到 {len(bands)} 个按钮，超过合理上限 {_MAX_OPTIONS} —— "
             "可能不是答题界面，或界面改版了"
         )
+    left, right = _px(image, _BUTTON_LEFT), _px(image, _BUTTON_RIGHT)
+    box_height = _px(image, _BUTTON_HEIGHT)
     boxes: list[Rect] = []
     for top, bottom in bands:
         center = (top + bottom) // 2
-        center = min(center, height - _BUTTON_HEIGHT // 2)
-        top_box = center - _BUTTON_HEIGHT // 2
-        boxes.append(
-            Rect(left=_BUTTON_LEFT, top=top_box, width=_BUTTON_RIGHT - _BUTTON_LEFT, height=_BUTTON_HEIGHT)
-        )
+        center = min(center, height - box_height // 2)
+        boxes.append(Rect(left=left, top=center - box_height // 2,
+                          width=right - left, height=box_height))
     return boxes
 
 
 def _detect_any_buttons(image: Image.Image) -> bool:
     """返回 True 表示"屏幕上还有按钮"（题面或反馈高亮）。"""
+    from .layout import _px, button_masks, option_area
+
+    top, bottom = option_area(image)
     arr = np.asarray(image.convert("RGB"))
-    region = arr[_OPTION_TOP:_OPTION_BOTTOM, _BUTTON_LEFT:_BUTTON_RIGHT]
-    R = region[:, :, 0].astype(int)
-    G = region[:, :, 1].astype(int)
-    B = region[:, :, 2].astype(int)
-    bright = (R + G + B) / 3
-    # 深蓝灰
-    gray = (bright > 40) & (bright < 110) & (B > 50) & (B > R + 5)
-    # 亮蓝紫高亮
-    blue = (B > 150) & (B > R + 30) & (bright > 110) & (bright < 220)
-    # 红色高亮
-    red = (R > 130) & (R > G + 30) & (R > B + 30)
+    region = arr[top:bottom, _px(image, _BUTTON_LEFT):_px(image, _BUTTON_RIGHT)]
+    masks = button_masks(region)
     # 任意一种按钮色 + 横向足够长 = 有按钮
-    any_btn = gray | blue | red
+    any_btn = masks["gray"] | masks["blue"] | masks["red"]
     row = any_btn.sum(axis=1)
-    big = (row > 100).sum()
-    return big >= 30  # 至少 30 行有按钮像素 = 至少一个横向色块
+    big = (row > _px(image, 100)).sum()
+    return big >= _px(image, 30)  # 至少 30 行有按钮像素 = 至少一个横向色块
 
 
 def pick_button(boxes: list[Rect], index: int) -> Rect:

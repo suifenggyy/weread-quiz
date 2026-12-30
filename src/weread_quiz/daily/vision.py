@@ -187,8 +187,16 @@ def _call_reader(reader, image, *, timeout=None, deadline=None):
 
 
 def _DAILY_CROP(image: Image.Image) -> Image.Image:
-    """裁掉顶/底装饰区，只留"答题卡片"。"""
-    return image.crop((30, 100, 400, 600))
+    """裁掉顶/底装饰区，只留"答题卡片"；纵向按版面结构找，窗口拉高/缩放后跟着走。"""
+    from . import layout
+
+    top = round(image.height * 100 / 788)
+    stack = layout.find_button_stack(image)
+    if stack:
+        bottom = min(image.height, layout.option_area(image, stack)[1] + layout._px(image, 60))
+    else:
+        bottom = round(image.height * 600 / 788)
+    return image.crop((layout._px(image, 30), top, layout._px(image, 400), max(top + 1, bottom)))
 
 
 # 判读结算页的 prompt。只抄画面上明确出现的文字，不许从星级、

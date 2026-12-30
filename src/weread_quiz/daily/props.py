@@ -17,20 +17,13 @@ import numpy as np
 from PIL import Image
 
 from ..models import Rect
+from . import layout
 
-# 道具区在标定坐标（430 宽）下的位置。
-#
-# 截图已由 capture 归一化到 430px 宽，因此这些坐标不随显示缩放变化。
-# 跳题卡在左、换题卡在右；文字紧跟在图标右侧。
-_PROP_ROW_TOP = 630
-_PROP_ROW_BOTTOM = 700
-_PROP_BOXES = {
-    "skip": Rect(44, _PROP_ROW_TOP, 163, _PROP_ROW_BOTTOM - _PROP_ROW_TOP),
-    "swap": Rect(224, _PROP_ROW_TOP, 163, _PROP_ROW_BOTTOM - _PROP_ROW_TOP),
-}
+# 道具卡的位置由 layout.prop_boxes 按结构找（按钮叠之下、以按钮叠中线左右对称），
+# 窗口拉高/缩放后不再落在固定像素上。跳题卡在左、换题卡在右；文字紧跟在图标右侧。
 _PROP_LABELS = {"skip": "跳题卡", "swap": "换题卡"}
 
-# 只识别文字带（跳过左侧图标）—— 图标是装饰性字形，会干扰文字识别。
+# 只识别文字带（跳过左侧图标；以下内缩量按 430 宽标定，用时乘 width/430）—— 图标是装饰性字形，会干扰文字识别。
 # 实测图标区同样会随可用状态变亮变暗，但判据只用文字带（见 has_enabled_color）。
 _TEXT_LEFT = 65
 _TEXT_RIGHT = 8
@@ -57,9 +50,15 @@ _BRIGHT_MIN_PIXELS = 40
 #
 # 它压在题号行和题干上：**出现和消失都会改变题干区像素**，所以
 # 不能拿它当"题干变了"的证据，也不能在它还在的时候读题号。
-_TOAST_BOX = Rect(140, 200, 150, 65)
+#
+# 位置不写死：在画面上半部找一块水平居中的近黑矩形（窗口拉高后它跟着题号行走）。
 _TOAST_DARK = 50
 _TOAST_MIN_PIXELS = 1000
+# 提示条外框相对画面宽度的尺寸范围（实测 120x54 / 430 宽），以及中心的横向范围。
+_TOAST_WIDTH = (0.2, 0.5)
+_TOAST_HEIGHT = (0.08, 0.2)
+_TOAST_CENTER = (0.35, 0.65)
+_TOAST_SEARCH = (0.1, 0.55)
 # 提示条是**卡面上的一块黑**，四周还是卡面的深蓝。整块画面都黑
 # （转场淡出、窗口被遮）不算提示条 —— 所以还要看盒子四周。
 _TOAST_RING = 12
@@ -82,10 +81,15 @@ class PropState:
         return self.count is not None and self.count > 0 and self.enabled_color
 
 
-def _text_rect(box: Rect) -> Rect:
-    return Rect(box.left + _TEXT_LEFT, box.top + _TEXT_TOP,
-                box.width - _TEXT_LEFT - _TEXT_RIGHT,
-                box.height - _TEXT_TOP - _TEXT_BOTTOM)
+def _text_rect(image: Image.Image, box: Rect) -> Rect:
+    left, right = layout._px(image, _TEXT_LEFT), layout._px(image, _TEXT_RIGHT)
+    top, bottom = layout._px(image, _TEXT_TOP), layout._px(image, _TEXT_BOTTOM)
+    return Rect(box.left + left, box.top + top,
+                box.width - left - right, box.height - top - bottom)
+
+
+def _prop_text_rects(image: Image.Image) -> dict[str, Rect]:
+    return {kind: _text_rect(image, box) for kind, box in layout.prop_boxes(image).items()}
 
 
 def has_enabled_color(image: Image.Image, kind: str) -> bool:
@@ -99,12 +103,17 @@ def has_enabled_color(image: Image.Image, kind: str) -> bool:
     **恒为 0 且暗色**，没有可用态样本可标定；用亮度能让两张卡共用一把尺子，
     但换题卡的亮色阈值仍属推断，等拿到真实样本再校准。
     """
-    rect = _text_rect(_PROP_BOXES[kind])
-    if image.width != 430 or image.height < rect.bottom or rect.width <= 0 or rect.height <= 0:
+    return _enabled(image, _prop_text_rects(image)[kind])
+
+
+def _enabled(image: Image.Image, rect: Rect) -> bool:
+    if (rect.left < 0 or rect.top < 0 or image.width < rect.right or image.height < rect.bottom
+            or rect.width <= 0 or rect.height <= 0):
         return False
     pixels = np.asarray(image.convert("RGB"))[rect.top:rect.bottom, rect.left:rect.right]
     bright = pixels.max(axis=2)
-    return int((bright >= _BRIGHT_LEVEL).sum()) >= _BRIGHT_MIN_PIXELS
+    u = layout.unit(image)
+    return int((bright >= _BRIGHT_LEVEL).sum()) >= _BRIGHT_MIN_PIXELS * u * u
 
 
 def has_toast(image: Image.Image) -> bool:
@@ -114,17 +123,36 @@ def has_toast(image: Image.Image) -> bool:
     也被污染。判据是**卡面上的一块近黑矩形**：盒子本身够黑，
     四周还得是卡面的深蓝 —— 整幅画面都黑的时候不算提示条。
     """
-    rect = _TOAST_BOX
-    if image.width != 430 or image.height < rect.bottom or rect.width <= 0 or rect.height <= 0:
+    import cv2
+
+    width, height = image.size
+    if width < 100 or height < 100:
         return False
     array = np.asarray(image.convert("RGB"))
     dark = array.max(axis=2) < _TOAST_DARK
-    if int(dark[rect.top:rect.bottom, rect.left:rect.right].sum()) < _TOAST_MIN_PIXELS:
+    top, bottom = int(height * _TOAST_SEARCH[0]), int(height * _TOAST_SEARCH[1])
+    contours, _ = cv2.findContours(dark[top:bottom].astype(np.uint8), cv2.RETR_LIST,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    u = layout.unit(image)
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (_TOAST_WIDTH[0] * width <= w <= _TOAST_WIDTH[1] * width
+                and _TOAST_HEIGHT[0] * width <= h <= _TOAST_HEIGHT[1] * width
+                and _TOAST_CENTER[0] * width <= x + w / 2 <= _TOAST_CENTER[1] * width):
+            continue
+        if _is_toast(dark, Rect(x, y + top, w, h), _TOAST_MIN_PIXELS * u * u,
+                     layout._px(image, _TOAST_RING)):
+            return True
+    return False
+
+
+def _is_toast(dark: np.ndarray, rect: Rect, min_pixels: float, ring_width: int) -> bool:
+    if int(dark[rect.top:rect.bottom, rect.left:rect.right].sum()) < min_pixels:
         return False
-    top = max(0, rect.top - _TOAST_RING)
-    left = max(0, rect.left - _TOAST_RING)
-    bottom = min(array.shape[0], rect.bottom + _TOAST_RING)
-    right = min(array.shape[1], rect.right + _TOAST_RING)
+    top = max(0, rect.top - ring_width)
+    left = max(0, rect.left - ring_width)
+    bottom = min(dark.shape[0], rect.bottom + ring_width)
+    right = min(dark.shape[1], rect.right + ring_width)
     ring = np.ones((bottom - top, right - left), dtype=bool)
     ring[rect.top - top:rect.bottom - top, rect.left - left:rect.right - left] = False
     count = int(ring.sum())
@@ -137,16 +165,17 @@ def read_props(image: Image.Image, ocr) -> list[PropState]:
     """复用已预热的 OCR 引擎，只识别两个已知文字带。
 
     不启动文本检测（那是给整图用的，慢一个数量级），因此拿不到框 ——
-    点击位置用固定的文字带，识别结果只用来读数量。
+    点击位置用结构定位出的文字带，识别结果只用来读数量。
     """
     runner = getattr(ocr, "_engine_run_text", None)
-    if (image.width != 430 or image.height < _PROP_ROW_BOTTOM
-            or getattr(ocr, "_engine", None) is None
+    if (getattr(ocr, "_engine", None) is None
             or getattr(ocr, "warm_error", None) or not callable(runner)):
         return []
     states = []
-    for kind, box in _PROP_BOXES.items():
-        rect = _text_rect(box)
+    for kind, rect in _prop_text_rects(image).items():
+        if (rect.left < 0 or rect.top < 0 or image.width < rect.right
+                or image.height < rect.bottom or rect.width <= 0 or rect.height <= 0):
+            return []
         crop = image.crop((rect.left, rect.top, rect.right, rect.bottom))
         crop = crop.resize((crop.width * 2, crop.height * 2))
         try:
@@ -164,7 +193,7 @@ def read_props(image: Image.Image, ocr) -> list[PropState]:
                 counts.append(int(match[1]))
         # 多条读数互相冲突时不能挑一个 —— 读不出就是读不出。
         count = counts[0] if len(counts) == 1 else None
-        states.append(PropState(kind, count, has_enabled_color(image, kind), rect))
+        states.append(PropState(kind, count, _enabled(image, rect), rect))
     return states
 
 
