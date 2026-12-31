@@ -284,6 +284,9 @@ def wait_for_question(cfg: DailyConfig, timeout: float | None = None, *,
                     safe_log(cfg.recorder, f"等待：题号兜底 OCR 出错（{type(exc).__name__}: {exc}）")
                 finally:
                     totals.add("题号OCR兜底", time.monotonic() - number_started, unit="次")
+                if number is None:
+                    safe_log(cfg.recorder, f"等待：像素门控未过（题面={screen_ok} 题干={stem_ok}），"
+                                           "题号兜底 OCR 也没读到「第N题」")
                 if number is not None and time.monotonic() < deadline:
                     safe_log(cfg.recorder, f"首题：像素门控未过（题面={screen_ok} 题干={stem_ok}），"
                                            f"OCR 读到题号第{number}题，按题面处理")

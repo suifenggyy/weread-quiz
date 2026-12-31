@@ -216,7 +216,7 @@ def find_progress_band(image: Image.Image,
     runs = text_runs(rows, top, bottom, max(1, _px(image, _TEXT_ROW_MIN)))
     low, high = _PROGRESS_HEIGHT[0] * u, _PROGRESS_HEIGHT[1] * u
     least, most = _PROGRESS_PIXELS[0] * u * u, _PROGRESS_PIXELS[1] * u * u
-    found = None
+    confirmed = last_small = None
     for index, (start, end) in enumerate(runs):
         height = end - start + 1
         pixels = int(rows[start:end + 1].sum())
@@ -229,10 +229,12 @@ def find_progress_band(image: Image.Image,
                       or int(rows[following[0]:following[1] + 1].sum()) >= pixels * _STEM_TALLER_RATIO)
             close = following[0] - end - 1 <= _STEM_MAX_GAP * u
             if taller and close:
-                found = (start, end)
+                confirmed = (start, end)
         elif stack:
-            found = (start, end)
-    return found
+            last_small = (start, end)
+    # 很短的题干（"末路之 ___"）本身也是一条小字行、又是按钮上方最后一行；
+    # 有下面紧跟题干的确认行时，不能让它顶替。
+    return confirmed or last_small
 
 
 def stem_area(image: Image.Image, stack: list[Block] | None = None) -> tuple[int, int] | None:

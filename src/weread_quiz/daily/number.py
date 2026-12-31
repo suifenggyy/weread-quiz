@@ -18,6 +18,8 @@ _NUMBER_BAND = (0.249, 0.274)
 # 再读不出就整条扫：等级徽标之下到题干第二行（788 高时 y185..300），只能走检测模式。
 _NUMBER_WIDE_BAND = (0.235, 0.381)
 _NUMBER_WIDE_RIGHT = 400
+# 最后一招：按文字内容在画面上半部整块找「第N题」（相对高度，只限定搜索范围）。
+_NUMBER_SCAN = (0.1, 0.55)
 
 # OCR 前的放大倍数。题号字很小，放大后才稳。
 _OCR_SCALE = 3
@@ -66,20 +68,32 @@ def read_question_number(image: Image.Image, ocr=None) -> int | None:
         detect_box = (left, int(height * _NUMBER_WIDE_BAND[0]),
                       _px(image, _NUMBER_WIDE_RIGHT), int(height * _NUMBER_WIDE_BAND[1]))
     band = _scaled(image, fast_box)
+    number = parse_question_number(_recognize_band(engine, band)) if band is not None else None
+    if number is not None:
+        return number
+    if detect_box != fast_box:
+        number = _detect_number(engine, image, detect_box)
+        if number is not None:
+            return number
+    # 几何找的那行可能不是题号行（很短的题干也像一条小字行）：
+    # 按文字内容在卡片上半部整块找「第N题」，不依赖任何行的位置。
+    return _detect_number(engine, image, (0, int(height * _NUMBER_SCAN[0]),
+                                          image.width, int(height * _NUMBER_SCAN[1])))
+
+
+def _detect_number(engine, image: Image.Image, box) -> int | None:
+    band = _scaled(image, box)
     if band is None:
         return None
-    text = _recognize_band(engine, band)
-    if not text:
-        if detect_box != fast_box:
-            band = _scaled(image, detect_box)
-        try:
-            result = engine._engine_run(band)
-        except Exception:  # noqa: BLE001 - 读不出当"不知道"
-            return None
-        text = "".join(line[1] for line in (result or []) if line[1].strip())
-    if not text:
+    try:
+        result = engine._engine_run(band)
+    except Exception:  # noqa: BLE001 - 读不出当"不知道"
         return None
-    return parse_question_number(text)
+    for line in result or []:
+        number = parse_question_number(line[1])
+        if number is not None:
+            return number
+    return None
 
 
 def _scaled(image: Image.Image, box):

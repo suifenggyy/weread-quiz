@@ -38,6 +38,8 @@ VARIANTS = {
     ("daily_poem_three_options.png", (201, 209), 3),
     # 用户在 Mac 上的截图：卡片上半部的蓝底曾和按钮连成一块，按钮叠找不到。
     ("daily_macos_screenshot_q2.png", (213, 225), 2),
+    # 很短的题干（"末路之 ___"）也是一条小字行，曾顶替题号行，题干区变成空的。
+    ("daily_macos_short_stem_q1.png", (215, 225), 3),
 ])
 def test_question_layout_follows_the_window(name, progress, buttons, variant):
     transform, offset, factor = VARIANTS[variant]

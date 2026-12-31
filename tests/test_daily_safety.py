@@ -490,6 +490,24 @@ def test_question_number_falls_back_to_detection():
                                              ocr=Engine()) == 2
 
 
+def test_question_number_found_by_text_when_located_row_is_the_stem(monkeypatch):
+    """几何认成了题干行（很短的题干"末路之 ___"）：按文字在卡片上半部找「第N题」。"""
+    from weread_quiz.daily import layout
+    from weread_quiz.daily import number as daily_number
+
+    monkeypatch.setattr(layout, "find_progress_band", lambda *a, **k: (249, 264))
+
+    class Engine:
+        def _engine_run_text(self, image):
+            return [("末路之", 0.95)]
+
+        def _engine_run(self, image):
+            return [(None, "LV.5", 0.9), (None, "第1题·共12题", 0.9), (None, "末路之", 0.9)]
+
+    assert daily_number.read_question_number(Image.new("RGB", (430, 810)),
+                                             ocr=Engine()) == 1
+
+
 def test_button_without_white_text_is_not_sent_to_recognizer():
     """按钮没有白字时不发送空裁图，避免单行识别器凭空补字。"""
     from weread_quiz.daily import ocr as daily_ocr
