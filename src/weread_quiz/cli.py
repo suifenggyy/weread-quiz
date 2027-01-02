@@ -176,6 +176,8 @@ def _check_model_access(vision, recorder) -> None:
         safe_log(recorder, message)
     else:
         safe_log(recorder, f"模型连通性检查通过：{cost:.0f}ms")
+    if getattr(vision, "uses_responses_api", False) is True:
+        print("✓ 模型只支持 Responses 接口，已自动改用 /responses")
 
 
 def _protocol_note(service) -> str:

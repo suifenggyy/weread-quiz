@@ -188,3 +188,74 @@ def test_check_access_tolerates_transient_problems(response, expected):
     with VisionService("http://example.invalid", "test", "x") as vision:
         vision._client = httpx.Client(transport=httpx.MockTransport(response))
         assert vision.check_access() == expected
+
+
+def _responses_server(answer='{"answer_index":1}', status="completed", reason=None):
+    """只认 /responses 的服务端（模拟 Copilot 代理上的 gpt-6 系列）。"""
+    seen = []
+
+    def handle(request):
+        import json
+        seen.append((request.url.path, json.loads(request.content)))
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(400, text=_UNSUPPORTED)
+        return httpx.Response(200, json={
+            "status": status,
+            "incomplete_details": {"reason": reason} if reason else None,
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {"type": "message", "content": [{"type": "output_text", "text": answer}]},
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 30, "total_tokens": 70},
+        })
+    return handle, seen
+
+
+def test_check_access_switches_to_responses_and_answers():
+    handle, seen = _responses_server()
+    logs = []
+    with VisionService("http://example.invalid/v1", "test", "gpt-x",
+                       timing_sink=logs.append) as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(handle))
+        assert vision.check_access() is None
+        assert vision.wire_api == "responses"
+        assert any("已改用 /responses" in line for line in logs)
+
+        assert vision.answer_from_text("题目", 3, timeout=5.0,
+                                       deadline=time.monotonic() + 5.0) == 1
+        path, payload = seen[-1]
+        assert path == "/v1/responses"
+        assert "temperature" not in payload and payload["max_output_tokens"] > 0
+        assert payload["input"][0]["content"] == [{"type": "input_text", "text": "题目"}]
+
+        vision.recognize(Image.new("RGB", (8, 8)), "读图")
+        content = seen[-1][1]["input"][0]["content"]
+        assert [part["type"] for part in content] == ["input_text", "input_image"]
+        assert content[1]["image_url"].startswith("data:image/jpeg;base64,")
+
+    usage = vision.usage.snapshot()
+    assert (usage.prompt_tokens, usage.completion_tokens) == (80, 60)
+
+
+def test_responses_truncation_maps_to_length():
+    handle, _ = _responses_server(answer="", status="incomplete", reason="max_output_tokens")
+    logs = []
+    with VisionService("http://example.invalid/v1", "test", "gpt-x",
+                       timing_sink=logs.append) as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(handle))
+        vision.check_access()
+        assert vision.answer_from_text("题目", 3, timeout=5.0,
+                                       deadline=time.monotonic() + 5.0) is None
+    assert any("reason=empty_content" in line and "finish_reason=length" in line
+               for line in logs)
+
+
+def test_check_access_keeps_chat_when_responses_also_fails():
+    from weread_quiz.errors import ModelAccessError
+
+    with VisionService("http://example.invalid/v1", "test", "x") as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(404, text='{"error":{"code":"model_not_found"}}')))
+        with pytest.raises(ModelAccessError, match="model_not_found.*chat/completions"):
+            vision.check_access()
+        assert vision.wire_api == "chat"

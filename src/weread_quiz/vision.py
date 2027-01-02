@@ -307,6 +307,51 @@ def _phase_budget_spent(deadline: float | None, request_start: float,
 
 
 _FATAL_ACCESS_STATUS = (400, 401, 403, 404)
+
+WIRE_CHAT = "chat"
+WIRE_RESPONSES = "responses"
+_WIRE_PATHS = {WIRE_CHAT: "/chat/completions", WIRE_RESPONSES: "/responses"}
+# Responses 的 incomplete_details.reason → Chat 的 finish_reason。
+_RESPONSES_FINISH = {"max_output_tokens": "length", "content_filter": "content_filter"}
+
+
+def _responses_content(content: list[dict]) -> list[dict]:
+    """Chat 的 content 片段换成 Responses 的 input_text / input_image。"""
+    converted = []
+    for item in content:
+        if item.get("type") == "image_url":
+            converted.append({"type": "input_image", "image_url": item["image_url"]["url"]})
+        else:
+            converted.append({"type": "input_text", "text": item.get("text", "")})
+    return converted
+
+
+def _responses_usage(raw):
+    """Responses 的 input/output_tokens 换成 UsageTracker 认的字段名。"""
+    if not isinstance(raw, dict):
+        return None
+    return {"prompt_tokens": raw.get("input_tokens"),
+            "completion_tokens": raw.get("output_tokens"),
+            "total_tokens": raw.get("total_tokens")}
+
+
+def _responses_message(data: dict) -> tuple[str, object]:
+    """从 Responses 回包取 (finish_reason, 正文)；没有 output 视为结构错误。"""
+    output = data["output"]
+    parts = [part.get("text") or ""
+             for item in output if isinstance(item, dict) and item.get("type") == "message"
+             for part in item.get("content") or []
+             if isinstance(part, dict) and part.get("type") == "output_text"]
+    text = "".join(parts) if parts else data.get("output_text")
+    status = data.get("status")
+    if status == "completed":
+        finish = "stop"
+    elif status == "incomplete":
+        details = data.get("incomplete_details") or {}
+        finish = _RESPONSES_FINISH.get(details.get("reason"), "unknown")
+    else:
+        finish = "unknown"
+    return finish, text
 # 代理常把上游错误 JSON 转义后塞进 message，引号前可能带反斜杠。
 _ERROR_CODE_RE = re.compile(r'\\?"(?:code|type)\\?"\s*:\s*\\?"([A-Za-z0-9_.-]{1,64})')
 
@@ -340,7 +385,11 @@ class VisionService:
         usage: UsageTracker | None = None,
         timing_sink: Callable[[str], None] | None = None,
     ) -> None:
-        self._url = f"{base_url.rstrip('/')}/chat/completions"
+        self._base_url = base_url.rstrip("/")
+        # 线协议：默认 Chat Completions；启动预检发现服务端只认 Responses
+        # （如 gpt-5/6 系列经 Copilot 代理）时自动切换，用户无需配置。
+        self.wire_api = WIRE_CHAT
+        self._url = f"{self._base_url}{_WIRE_PATHS[WIRE_CHAT]}"
         self._headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -387,20 +436,21 @@ class VisionService:
         服务端明确拒绝（400/401/403/404）抛 ModelAccessError —— 这种错每题
         都会重现，继续跑只会把每日一答的唯一机会蒙掉。网络抖动、超时、
         429/5xx 等可能自愈的问题只返回说明文字，由调用方告警后继续。
+
+        Chat Completions 被拒时再试一次 Responses；能通就整场改走 Responses。
         """
         if not self._enabled:
             return None
-        payload = {
-            "model": self._model,
-            "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 16,
-            "temperature": 0,
-        }
-        if not self._thinking and self._is_minimax:
-            payload["thinking"] = {"type": "disabled"}
         try:
-            resp = self._get_client().post(
-                self._url, json=payload, headers=self._headers, timeout=timeout)
+            resp = self._probe(timeout)
+            if resp.status_code in _FATAL_ACCESS_STATUS and self.wire_api == WIRE_CHAT:
+                self._use_wire(WIRE_RESPONSES)
+                fallback = self._probe(timeout)
+                if fallback.status_code < 400:
+                    self._log(f"模型「{self._model}」不支持 /chat/completions"
+                              f"（{_http_error_detail(resp)}），已改用 /responses")
+                    return None
+                self._use_wire(WIRE_CHAT)
         except Exception as exc:  # noqa: BLE001 - 连不上不等于配置错
             return f"{type(exc).__name__}"
         if resp.status_code in _FATAL_ACCESS_STATUS:
@@ -411,6 +461,42 @@ class VisionService:
         if resp.status_code >= 400:
             return _http_error_detail(resp)
         return None
+
+    def _payload(self, content: list[dict], max_tokens: int) -> dict:
+        """按当前线协议组请求体。max_tokens 必须给够：推理模型的思考也吃 token。"""
+        if self.wire_api == WIRE_RESPONSES:
+            # Responses 端的推理模型不接受 temperature，发了直接 400。
+            return {
+                "model": self._model,
+                "input": [{"role": "user", "content": _responses_content(content)}],
+                "max_output_tokens": max_tokens,
+            }
+        payload = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+        }
+        # MiniMax 省略 thinking 时默认开启；仅在明确关闭时发私有扩展。
+        if not self._thinking and self._is_minimax:
+            payload["thinking"] = {"type": "disabled"}
+        return payload
+
+    def _probe(self, timeout: float) -> httpx.Response:
+        payload = self._payload([{"type": "text", "text": "ping"}], 16)
+        return self._get_client().post(
+            self._url, json=payload, headers=self._headers, timeout=timeout)
+
+    def _use_wire(self, wire: str) -> None:
+        self.wire_api = wire
+        self._url = f"{self._base_url}{_WIRE_PATHS[wire]}"
+
+    def _log(self, message: str) -> None:
+        if self._timing_sink is not None:
+            try:
+                self._timing_sink(message)
+            except Exception:  # noqa: BLE001
+                pass
 
     def close(self) -> None:
         """关掉长连接。不用也能跑完（进程退出即回收），但显式释放更干净。"""
@@ -518,17 +604,7 @@ class VisionService:
         effective = None
         try:
             _check_deadline(deadline)
-            # max_tokens 必须给够：推理模型的 <think> 思考块也吃 token。
-            payload = {
-                "model": self._model,
-                "messages": [{"role": "user", "content": content}],
-                "max_tokens": max_tokens,
-                "temperature": 0,
-            }
-            # MiniMax 省略 thinking 时默认开启；仅在明确关闭时发私有扩展。
-            #
-            if not self._thinking and self._is_minimax:
-                payload["thinking"] = {"type": "disabled"}
+            payload = self._payload(content, max_tokens)
             # 连接生命周期仍交给 _get_client / close()，不能 with client。
             with timing.stage("客户端准备"):
                 client = self._get_client()
@@ -560,15 +636,19 @@ class VisionService:
                         data = resp.json()
                     raw_usage = data.get("usage") if isinstance(data, dict) else None
             finally:
-                self.usage.record(raw_usage)
+                self.usage.record(_responses_usage(raw_usage)
+                                  if self.wire_api == WIRE_RESPONSES else raw_usage)
             _check_deadline(deadline)
             if resp.status_code >= 400:
                 raise AnswerUnavailable(reason)
-            choice = data["choices"][0]
-            finish = choice.get("finish_reason")
+            if self.wire_api == WIRE_RESPONSES:
+                finish, original = _responses_message(data)
+            else:
+                choice = data["choices"][0]
+                finish = choice.get("finish_reason")
+                original = choice["message"]["content"]
             finish_reason = finish if finish in ("stop", "length", "content_filter", "tool_calls", "function_call") else "unknown"
-            content_text = choice["message"]["content"] or ""
-            original = choice["message"]["content"]
+            content_text = original or ""
             content_type = (type(original).__name__ if type(original) in
                             (str, list, dict, int, float, bool, type(None)) else "other")
             content_empty = not original

@@ -270,6 +270,12 @@ class ModelService:
                 pass
         return time.perf_counter() - started
 
+    @property
+    def uses_responses_api(self) -> bool:
+        """有没有底层服务在预检后改走了 /responses。"""
+        return any(getattr(service, "wire_api", None) == "responses"
+                   for service in self._services())
+
     def check_access(self, timeout: float = 15.0) -> str | None:
         """逐个确认底层模型可用；配置错误由底层抛 ModelAccessError。"""
         problems = []
