@@ -13,7 +13,7 @@ from typing import Callable
 import httpx
 from PIL import Image
 
-from .errors import AnswerUnavailable, RecognitionTimeout
+from .errors import AnswerUnavailable, ModelAccessError, RecognitionTimeout
 from .request_timing import RequestTiming
 from .usage import UsageTracker
 
@@ -306,6 +306,23 @@ def _phase_budget_spent(deadline: float | None, request_start: float,
     return deadline - request_start <= effective + _PHASE_EPSILON
 
 
+_FATAL_ACCESS_STATUS = (400, 401, 403, 404)
+# 代理常把上游错误 JSON 转义后塞进 message，引号前可能带反斜杠。
+_ERROR_CODE_RE = re.compile(r'\\?"(?:code|type)\\?"\s*:\s*\\?"([A-Za-z0-9_.-]{1,64})')
+
+
+def _http_error_detail(resp) -> str:
+    """HTTP 状态码加服务端错误码（只取受控的短标识，不记原文）。"""
+    detail = f"status={resp.status_code}"
+    try:
+        codes = [c for c in _ERROR_CODE_RE.findall(resp.text) if c != "error"]
+    except Exception:  # noqa: BLE001
+        codes = []
+    if codes:
+        detail += f" error_code={codes[0]}"
+    return detail
+
+
 class VisionService:
     """调用视觉模型识别题目并判答案。"""
 
@@ -363,6 +380,37 @@ class VisionService:
         except Exception:  # noqa: BLE001 - 预热失败不该影响答题
             return 0.0
         return time.perf_counter() - started
+
+    def check_access(self, timeout: float = 15.0) -> str | None:
+        """发一个极小请求，确认模型名/端点/密钥可用。
+
+        服务端明确拒绝（400/401/403/404）抛 ModelAccessError —— 这种错每题
+        都会重现，继续跑只会把每日一答的唯一机会蒙掉。网络抖动、超时、
+        429/5xx 等可能自愈的问题只返回说明文字，由调用方告警后继续。
+        """
+        if not self._enabled:
+            return None
+        payload = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 16,
+            "temperature": 0,
+        }
+        if not self._thinking and self._is_minimax:
+            payload["thinking"] = {"type": "disabled"}
+        try:
+            resp = self._get_client().post(
+                self._url, json=payload, headers=self._headers, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - 连不上不等于配置错
+            return f"{type(exc).__name__}"
+        if resp.status_code in _FATAL_ACCESS_STATUS:
+            raise ModelAccessError(
+                f"模型「{self._model}」不可用：{_http_error_detail(resp)}"
+                f"（{self._url}）—— 请检查 .env 里的模型名、地址和密钥"
+            )
+        if resp.status_code >= 400:
+            return _http_error_detail(resp)
+        return None
 
     def close(self) -> None:
         """关掉长连接。不用也能跑完（进程退出即回收），但显式释放更干净。"""
@@ -465,6 +513,7 @@ class VisionService:
         path = "image" if any(item.get("type") == "image_url" for item in content) else "text"
         reason, finish_reason, content_type = "request_failed", "unknown", "missing"
         content_empty, thinking = True, "unknown"
+        http_detail = ""
         request_start = 0.0
         effective = None
         try:
@@ -497,6 +546,7 @@ class VisionService:
                                        **trace_options, **options)
                 if resp.status_code >= 400:
                     reason = "http_status"
+                    http_detail = _http_error_detail(resp)
                     if deadline is None:
                         raise AnswerUnavailable(f"模型 API 返回 {resp.status_code}: {resp.text[:200]}")
                     try:
@@ -552,7 +602,8 @@ class VisionService:
                         deadline, request_start, effective):
                     reason = "request_timeout"
                 self._failure_summary(path, reason, started, deadline, type(exc).__name__,
-                                      finish_reason, content_type, content_empty, thinking)
+                                      finish_reason, content_type, content_empty, thinking,
+                                      http_detail)
                 if reason in ("deadline_exceeded", "request_timeout"):
                     raise RecognitionTimeout(reason) from None
                 raise AnswerUnavailable(reason) from None
@@ -565,7 +616,7 @@ class VisionService:
 
     def _failure_summary(self, path, reason, started, deadline, exception="none",
                          finish_reason="unknown", content_type="unknown",
-                         content_empty=True, thinking="unknown") -> None:
+                         content_empty=True, thinking="unknown", detail="") -> None:
         if self._timing_sink is None:
             return
         try:
@@ -574,7 +625,8 @@ class VisionService:
                 f"模型失败 path={path} reason={reason} exception={exception} "
                 f"elapsed={time.monotonic() - started:.3f}s remaining={remaining} "
                 f"finish_reason={finish_reason} content_type={content_type} "
-                f"content_empty={content_empty} thinking={thinking}")
+                f"content_empty={content_empty} thinking={thinking}"
+                f"{' ' + detail if detail else ''}")
         except Exception:
             pass
 

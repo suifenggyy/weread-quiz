@@ -149,3 +149,42 @@ def test_parse_reason_never_uses_arbitrary_exception_text(monkeypatch):
         vision.read_question(Image.new("RGB", (430, 788)), deadline=time.monotonic() + 6.0)
     assert any("parse_reason=unexpected_parse_error" in line for line in logs)
     assert all("PRIVATE_EXCEPTION" not in line and "PRIVATE_RESPONSE" not in line for line in logs)
+
+
+_UNSUPPORTED = ('{"error":{"message":"{\\"error\\":{\\"message\\":\\"model \\\\\\"x\\\\\\" is not '
+                'accessible\\",\\"code\\":\\"unsupported_api_for_model\\"}}\\n","type":"error"}}')
+
+
+def test_http_failure_summary_records_status_and_error_code():
+    """deadline 模式下 HTTP 4xx 也要在日志里留状态码，不能只写 http_status。"""
+    logs = []
+    with VisionService("http://example.invalid", "test", "x",
+                       timing_sink=logs.append) as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(400, text=_UNSUPPORTED)))
+        assert vision.answer_from_text(
+            "题目", 2, timeout=5.0, deadline=time.monotonic() + 5.0) is None
+    failure = [line for line in logs if line.startswith("模型失败")]
+    assert failure and "status=400 error_code=unsupported_api_for_model" in failure[0]
+    assert "accessible" not in failure[0]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_check_access_rejects_config_errors(status):
+    from weread_quiz.errors import ModelAccessError
+
+    with VisionService("http://example.invalid", "test", "x") as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(status, text=_UNSUPPORTED)))
+        with pytest.raises(ModelAccessError, match="unsupported_api_for_model"):
+            vision.check_access()
+
+
+@pytest.mark.parametrize("response,expected", [
+    (lambda request: httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]}), None),
+    (lambda request: httpx.Response(503, text="busy"), "status=503"),
+])
+def test_check_access_tolerates_transient_problems(response, expected):
+    with VisionService("http://example.invalid", "test", "x") as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(response))
+        assert vision.check_access() == expected

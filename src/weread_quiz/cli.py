@@ -162,6 +162,22 @@ def _warmup_client(vision) -> float:
         return 0.0
 
 
+def _check_model_access(vision, recorder) -> None:
+    """答题前确认模型可用。配置错误直接抛 ModelAccessError，别拿蒙答去试。"""
+    check = getattr(vision, "check_access", None)
+    if not callable(check):
+        return
+    started = time.perf_counter()
+    problem = check()
+    cost = (time.perf_counter() - started) * 1000
+    if problem:
+        message = f"模型连通性检查未通过（{problem}），继续运行；答题时可能蒙答"
+        print(f"⚠ {message}")
+        safe_log(recorder, message)
+    else:
+        safe_log(recorder, f"模型连通性检查通过：{cost:.0f}ms")
+
+
 def _protocol_note(service) -> str:
     """启动时说一句这个模型走的是哪种协议、能不能读图。"""
     protocol = getattr(service, "protocol", "chat")
@@ -421,6 +437,7 @@ def _cmd_daily(dry_run: bool, route_name: str = "daily-days") -> int:
     try:
         warm_cost = _warmup_client(vision)
         safe_log(recorder, f"连接预热：{warm_cost * 1000:.0f}ms（建 SSL context 与长连接）")
+        _check_model_access(vision, recorder)
         # OCR 快路径：门控不通过就自动回退图片路径，所以接上它没有正确性
         # 风险，只有收益。阈值靠跑真实局校准（见 daily_ocr 模块开头）。
         #
@@ -629,6 +646,7 @@ def _cmd_pk(dry_run: bool, max_questions: int, keep_days: int | None = None,
     if console_moved:
         print("（控制台压着小程序窗口，已挪开 —— 跑完还原）")
     try:
+        _check_model_access(vision, recorder)
         if not dry_run:
             # 正式模式才推进 —— dry-run 的意义是"看看当前这题能不能识别
             # 对"，它需要用户已经手动停在答题页。

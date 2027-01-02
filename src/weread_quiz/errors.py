@@ -25,6 +25,10 @@ class OcrRejected(AnswerUnavailable):
 # ---- 必须立即停止 ----
 
 
+class ModelAccessError(WqError):
+    """模型配置不可用（模型名/端点/密钥被服务端明确拒绝），答题前就该停。"""
+
+
 class WindowNotFound(WqError):
     """未找到微信宿主窗口。"""
 

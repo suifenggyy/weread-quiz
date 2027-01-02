@@ -270,6 +270,17 @@ class ModelService:
                 pass
         return time.perf_counter() - started
 
+    def check_access(self, timeout: float = 15.0) -> str | None:
+        """逐个确认底层模型可用；配置错误由底层抛 ModelAccessError。"""
+        problems = []
+        for service in self._services():
+            check = getattr(service, "check_access", None)
+            if callable(check):
+                problem = check(timeout=timeout)
+                if problem:
+                    problems.append(problem)
+        return "；".join(problems) or None
+
     def close(self) -> None:
         for service in self._services():
             try:
