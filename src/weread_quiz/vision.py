@@ -441,18 +441,28 @@ class VisionService:
         """
         if not self._enabled:
             return None
+        problem = None
         try:
             resp = self._probe(timeout)
-            if resp.status_code in _FATAL_ACCESS_STATUS and self.wire_api == WIRE_CHAT:
-                self._use_wire(WIRE_RESPONSES)
-                fallback = self._probe(timeout)
-                if fallback.status_code < 400:
-                    self._log(f"模型「{self._model}」不支持 /chat/completions"
-                              f"（{_http_error_detail(resp)}），已改用 /responses")
-                    return None
-                self._use_wire(WIRE_CHAT)
         except Exception as exc:  # noqa: BLE001 - 连不上不等于配置错
-            return f"{type(exc).__name__}"
+            resp, problem = None, type(exc).__name__
+        # Chat 被拒或超时都再试 Responses：代理偶尔慢一拍，不能因此整场
+        # 停在一个注定失败的协议上。
+        if self.wire_api == WIRE_CHAT and (
+                resp is None or resp.status_code in _FATAL_ACCESS_STATUS):
+            self._use_wire(WIRE_RESPONSES)
+            try:
+                fallback = self._probe(timeout)
+            except Exception:  # noqa: BLE001
+                fallback = None
+            if fallback is not None and fallback.status_code < 400:
+                why = _http_error_detail(resp) if resp is not None else problem
+                self._log(f"模型「{self._model}」/chat/completions 不可用"
+                          f"（{why}），已改用 /responses")
+                return None
+            self._use_wire(WIRE_CHAT)
+        if resp is None:
+            return problem
         if resp.status_code in _FATAL_ACCESS_STATUS:
             raise ModelAccessError(
                 f"模型「{self._model}」不可用：{_http_error_detail(resp)}"
@@ -623,6 +633,13 @@ class VisionService:
                 if resp.status_code >= 400:
                     reason = "http_status"
                     http_detail = _http_error_detail(resp)
+                    if (self.wire_api == WIRE_CHAT
+                            and "unsupported_api_for_model" in http_detail):
+                        # 预检没能切换（如预检超时）—— 当场切，本题后续的
+                        # 图片兜底就能走 /responses。
+                        self._use_wire(WIRE_RESPONSES)
+                        self._log(f"模型「{self._model}」不支持 /chat/completions，"
+                                  f"后续请求改用 /responses")
                     if deadline is None:
                         raise AnswerUnavailable(f"模型 API 返回 {resp.status_code}: {resp.text[:200]}")
                     try:

@@ -259,3 +259,26 @@ def test_check_access_keeps_chat_when_responses_also_fails():
         with pytest.raises(ModelAccessError, match="model_not_found.*chat/completions"):
             vision.check_access()
         assert vision.wire_api == "chat"
+
+
+def test_check_access_tries_responses_when_chat_probe_times_out():
+    def handle(request):
+        if request.url.path.endswith("/chat/completions"):
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"status": "completed", "output": []})
+
+    with VisionService("http://example.invalid/v1", "test", "x") as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(handle))
+        assert vision.check_access() is None
+        assert vision.wire_api == "responses"
+
+
+def test_unsupported_api_during_run_switches_next_request_to_responses():
+    handle, seen = _responses_server()
+    with VisionService("http://example.invalid/v1", "test", "gpt-x") as vision:
+        vision._client = httpx.Client(transport=httpx.MockTransport(handle))
+        assert vision.answer_from_text("题目", 3, timeout=5.0,
+                                       deadline=time.monotonic() + 5.0) is None
+        assert vision.answer_from_text("题目", 3, timeout=5.0,
+                                       deadline=time.monotonic() + 5.0) == 1
+    assert [path for path, _ in seen] == ["/v1/chat/completions", "/v1/responses"]
